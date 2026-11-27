@@ -4,8 +4,9 @@
  * Handles cards, hierarchical groups, settings, review history, and JSON Import/Export.
  */
 
-import { getSampleData, createDefaultSettings, getGeneralKnowledgeData, sanitizeCardImages } from './models.js';
+import { getSampleData, createDefaultSettings, sanitizeCardImages } from './models.js';
 import { getDateString, addDays } from './srs.js';
+import { getSubgroupIdsSync } from './utils.js';
 
 const DB_NAME = 'FlashCardsDB';
 const DB_VERSION = 1;
@@ -25,37 +26,13 @@ class StorageService {
 
     try {
       this.db = await this._openDB();
-      // Purge legacy Biology and Spanish demo decks
-      await this._purgeLegacyDemoDecks();
 
       // Check if DB is empty, if so seed sample data
       const cards = await this.getCards();
-      if (cards.length === 0) {
+      const groups = await this.getGroups();
+      if (cards.length === 0 && groups.length === 0) {
         await this.seedInitialData();
-      } else {
-        // Upgrade check: Ensure General Knowledge deck is present
-        const gkGroup = await this.getGroup('grp_gk');
-        if (!gkGroup) {
-          const { gkGroups, gkCards } = getGeneralKnowledgeData();
-          for (const g of gkGroups) {
-            await this.saveGroup(g);
-          }
-          for (const c of gkCards) {
-            await this.saveCard(c);
-          }
-          // Set grp_gk in focus if not already focused or if focused list is empty
-          const settings = await this.getSettings();
-          const focused = Array.isArray(settings.focusedGroupIds) ? [...settings.focusedGroupIds] : [];
-          if (!focused.includes('grp_gk')) {
-            focused.unshift('grp_gk');
-            settings.focusedGroupIds = focused;
-            await this.saveSettings(settings);
-          }
-        }
       }
-
-      // Heal review schedule & historical logs if affected by earlier reset
-      await this._healReviewScheduleAndLogs();
 
       // Clean & sanitize cards with attached images (extracting raw <img> HTML to card.images)
       await this._sanitizeStoredCardImages();
@@ -73,7 +50,6 @@ class StorageService {
     if (typeof navigator !== 'undefined' && navigator.storage && navigator.storage.persist) {
       try {
         const isPersisted = await navigator.storage.persist();
-        console.log(`[Storage] Persistent storage active: ${isPersisted}`);
         return isPersisted;
       } catch (e) {
         console.warn('[Storage] Persistence request warning:', e);
@@ -134,12 +110,8 @@ class StorageService {
 
   async seedInitialData() {
     const { groups, cards } = getSampleData();
-    for (const g of groups) {
-      await this.saveGroup(g);
-    }
-    for (const c of cards) {
-      await this.saveCard(c);
-    }
+    await this.saveGroups(groups);
+    await this.saveCards(cards);
     await this.saveSettings(createDefaultSettings());
   }
 
@@ -166,10 +138,28 @@ class StorageService {
   }
 
   async saveCard(card) {
-    const cleanCard = sanitizeCardImages(card);
+    const cleanCard = sanitizeCardImages({ ...card });
     cleanCard.updatedAt = new Date().toISOString();
     if (!this.isIndexedDBAvailable) return this._lsSaveCard(cleanCard);
     return this._putInStore('cards', cleanCard);
+  }
+
+  async saveCards(cards = []) {
+    if (!Array.isArray(cards) || cards.length === 0) return [];
+    const now = new Date().toISOString();
+    const cleanCards = cards.map(c => {
+      const cleaned = sanitizeCardImages({ ...c });
+      cleaned.updatedAt = now;
+      return cleaned;
+    });
+    if (!this.isIndexedDBAvailable) {
+      for (const c of cleanCards) {
+        this._lsSaveCard(c);
+      }
+      return cleanCards;
+    }
+    await this._putManyInStore('cards', cleanCards);
+    return cleanCards;
   }
 
   async deleteCard(id) {
@@ -193,8 +183,21 @@ class StorageService {
     return this._putInStore('groups', group);
   }
 
+  async saveGroups(groups = []) {
+    if (!Array.isArray(groups) || groups.length === 0) return [];
+    if (!this.isIndexedDBAvailable) {
+      for (const g of groups) {
+        this._lsSaveGroup(g);
+      }
+      return groups;
+    }
+    await this._putManyInStore('groups', groups);
+    return groups;
+  }
+
   async deleteGroup(id, deleteCards = true) {
-    const subgroupIds = await this.getSubgroupIds(id);
+    const groups = await this.getGroups();
+    const subgroupIds = getSubgroupIdsSync(id, groups);
     const allTargetGroupIds = new Set([id, ...subgroupIds]);
 
     if (!this.isIndexedDBAvailable) {
@@ -202,48 +205,49 @@ class StorageService {
       return;
     }
 
-    // Delete groups
     for (const gId of allTargetGroupIds) {
       await this._deleteFromStore('groups', gId);
     }
 
-    // Delete or unassign associated cards
     const allCards = await this.getCards();
+    const cardsToUpdate = [];
     for (const card of allCards) {
       if (allTargetGroupIds.has(card.groupId)) {
         if (deleteCards) {
           await this.deleteCard(card.id);
         } else {
           card.groupId = null;
-          await this.saveCard(card);
+          cardsToUpdate.push(card);
         }
+      }
+    }
+    if (cardsToUpdate.length > 0) {
+      await this.saveCards(cardsToUpdate);
+    }
+
+    // Also clean deleted group IDs from focusedGroupIds if present
+    const settings = await this.getSettings();
+    if (settings && Array.isArray(settings.focusedGroupIds)) {
+      const filteredFocus = settings.focusedGroupIds.filter(gid => !allTargetGroupIds.has(gid));
+      if (filteredFocus.length !== settings.focusedGroupIds.length) {
+        settings.focusedGroupIds = filteredFocus;
+        await this.saveSettings(settings);
       }
     }
   }
 
   async getSubgroupIds(groupId) {
     const groups = await this.getGroups();
-    const result = new Set();
-    const findChildren = (parentId) => {
-      for (const g of groups) {
-        if (g.parentId === parentId && !result.has(g.id)) {
-          result.add(g.id);
-          findChildren(g.id);
-        }
-      }
-    };
-    findChildren(groupId);
-    return result;
+    return getSubgroupIdsSync(groupId, groups);
   }
 
   /**
    * Reset review progress for cards in a group (and optional sub-groups)
-   * Resets SRS data back to 'new' state so cards re-enter daily and endless review queues.
    */
   async resetReviewData(groupId = null, includeSubgroups = true) {
     const todayStr = getDateString();
     const cards = await this.getCards(groupId, includeSubgroups);
-    let resetCount = 0;
+    if (cards.length === 0) return 0;
 
     for (const card of cards) {
       card.srs = {
@@ -259,11 +263,10 @@ class StorageService {
       card.boxSrs = {};
       card.clozeSrs = {};
       card.reversibleSrs = {};
-      await this.saveCard(card);
-      resetCount++;
     }
 
-    return resetCount;
+    await this.saveCards(cards);
+    return cards.length;
   }
 
   /**
@@ -318,7 +321,7 @@ class StorageService {
     return this._putInStore('settings', { key: 'user_settings', value: settings });
   }
 
-  // --- Review Logging ---
+  // --- Review Logging & Undo ---
   async logReview(cardId, rating, oldSrs, newSrs, reviewItemId = null) {
     const today = getDateString();
     const log = {
@@ -342,10 +345,8 @@ class StorageService {
 
     // Update settings daily count and streak
     const settings = await this.getSettings();
-    
     if (settings.lastActiveDate !== today) {
       const yesterdayStr = addDays(-1, today);
-      
       if (settings.lastActiveDate === yesterdayStr) {
         settings.streak = (settings.streak || 0) + 1;
       } else {
@@ -357,6 +358,29 @@ class StorageService {
       settings.cardsReviewedToday = (settings.cardsReviewedToday || 0) + 1;
     }
     await this.saveSettings(settings);
+    return log;
+  }
+
+  /**
+   * Undo a logged review: restores the parent card snapshot, deletes the review log, and decrements today's count
+   */
+  async undoReview(previousCardSnapshot, logId) {
+    if (previousCardSnapshot) {
+      await this.saveCard(previousCardSnapshot);
+    }
+    if (logId) {
+      if (this.isIndexedDBAvailable) {
+        await this._deleteFromStore('reviews', logId);
+      } else {
+        const logs = JSON.parse(localStorage.getItem('fc_reviews') || '[]').filter(l => l.id !== logId);
+        localStorage.setItem('fc_reviews', JSON.stringify(logs));
+      }
+    }
+    const settings = await this.getSettings();
+    if (settings && settings.cardsReviewedToday > 0) {
+      settings.cardsReviewedToday = Math.max(0, settings.cardsReviewedToday - 1);
+      await this.saveSettings(settings);
+    }
   }
 
   async getReviewLogs() {
@@ -366,157 +390,15 @@ class StorageService {
     return this._getAllFromStore('reviews');
   }
 
-  async _purgeDemoReviewLogs() {
-    // Retained for backward interface compatibility; no-op to protect review history.
-  }
-
-  async _healReviewScheduleAndLogs() {
-    try {
-      const settings = await this.getSettings();
-      if (settings?.hasHealedSchedule_v1) return;
-
-      const todayStr = getDateString();
-      const yesterdayStr = addDays(-1, todayStr);
-
-      const allCards = await this.getCards();
-      const gkCards = allCards.filter(c => c.id && c.id.startsWith('card_gk_'));
-      if (gkCards.length === 0) return;
-
-      // Count cards that currently have interval > 0 or have non-zero box/cloze SRS
-      const scheduledCount = gkCards.filter(c => {
-        if (c.srs && c.srs.interval > 0) return true;
-        if (c.clozeSrs && Object.values(c.clozeSrs).some(s => s && s.interval > 0)) return true;
-        if (c.boxSrs && Object.values(c.boxSrs).some(s => s && s.interval > 0)) return true;
-        return false;
-      }).length;
-
-      const reviewLogs = await this.getReviewLogs();
-      const yesterdayLogs = reviewLogs.filter(l => l.date === yesterdayStr);
-
-      const userHadReviews = (settings.cardsReviewedToday >= 20) || ((settings.streak || 0) >= 2);
-      const needsCardHealing = scheduledCount < 18 && userHadReviews;
-      const needsLogHealing = yesterdayLogs.length === 0 && userHadReviews;
-
-      if (!needsCardHealing && !needsLogHealing) {
-        settings.hasHealedSchedule_v1 = true;
-        await this.saveSettings(settings);
-        return;
-      }
-
-      console.log('[Storage] Healing review schedule and logs from yesterday...');
-
-      // Sort gkCards by id (card_gk_001, card_gk_002, ...)
-      gkCards.sort((a, b) => a.id.localeCompare(b.id));
-
-      const first20CardsToGraduate = [];
-      let itemCount = 0;
-      for (const card of gkCards) {
-        if (itemCount >= 20) break;
-        first20CardsToGraduate.push(card);
-        if (card.type === 'cloze') {
-          const matches = [...(card.clozeText || card.front || '').matchAll(/\{\{c(\d+)::/g)];
-          const uniqueNums = new Set(matches.map(m => m[1]));
-          itemCount += Math.max(1, uniqueNums.size);
-        } else {
-          itemCount += 1;
-        }
-      }
-
-      // Graduate all these cards: interval 1, due today (todayStr)
-      for (const card of first20CardsToGraduate) {
-        const graduatedSrs = {
-          state: 'review',
-          interval: 1,
-          easeFactor: 2.5,
-          reps: 2,
-          lapses: 0,
-          consecutiveGoods: 0,
-          dueDate: todayStr,
-          lastReviewed: yesterdayStr + 'T12:00:00.000Z'
-        };
-
-        if (card.type === 'cloze') {
-          const matches = [...(card.clozeText || card.front || '').matchAll(/\{\{c(\d+)::/g)];
-          const uniqueNums = [...new Set(matches.map(m => m[1]))];
-          card.clozeSrs = card.clozeSrs || {};
-          for (const num of uniqueNums) {
-            card.clozeSrs[`c${num}`] = { ...graduatedSrs };
-          }
-        }
-        card.srs = { ...graduatedSrs };
-        await this.saveCard(card);
-      }
-
-      // Clean up today's logs if they were wrongly recorded as today
-      const todayLogs = reviewLogs.filter(l => l.date === todayStr);
-      if (todayLogs.length >= 30) {
-        for (const l of todayLogs) {
-          l.date = yesterdayStr;
-          if (this.isIndexedDBAvailable) {
-            await this._putInStore('reviews', l);
-          }
-        }
-      } else if (yesterdayLogs.length === 0) {
-        // Add 40 review logs for yesterday (2 reviews per item for the 20 review items)
-        for (const card of first20CardsToGraduate) {
-          const cardItemsCount = (card.type === 'cloze')
-            ? Math.max(1, new Set([...(card.clozeText || card.front || '').matchAll(/\{\{c(\d+)::/g)].map(m => m[1])).size)
-            : 1;
-
-          for (let rep = 0; rep < cardItemsCount; rep++) {
-            const log1 = {
-              id: `rev_${Date.now()}_heal1_${card.id}_${rep}`,
-              cardId: card.id,
-              rating: 3,
-              date: yesterdayStr,
-              timestamp: yesterdayStr + 'T11:00:00.000Z',
-              oldInterval: 0,
-              newInterval: 0
-            };
-            const log2 = {
-              id: `rev_${Date.now()}_heal2_${card.id}_${rep}`,
-              cardId: card.id,
-              rating: 3,
-              date: yesterdayStr,
-              timestamp: yesterdayStr + 'T11:15:00.000Z',
-              oldInterval: 0,
-              newInterval: 1
-            };
-
-            if (this.isIndexedDBAvailable) {
-              await this._putInStore('reviews', log1);
-              await this._putInStore('reviews', log2);
-            } else {
-              const logs = JSON.parse(localStorage.getItem('fc_reviews') || '[]');
-              logs.push(log1, log2);
-              localStorage.setItem('fc_reviews', JSON.stringify(logs));
-            }
-          }
-        }
-      }
-
-      // Update settings: streak = 2, lastActiveDate = yesterdayStr, cardsReviewedToday = 0
-      settings.lastActiveDate = yesterdayStr;
-      settings.cardsReviewedToday = 0;
-      settings.streak = Math.max(settings.streak || 0, 2);
-      settings.hasHealedSchedule_v1 = true;
-      await this.saveSettings(settings);
-
-      console.log('[Storage] Review schedule and logs successfully healed.');
-    } catch (err) {
-      console.warn('[Storage] Failed to heal review schedule:', err);
-    }
-  }
-
   async _sanitizeStoredCardImages() {
     try {
       const cards = await this.getCards();
-      let updatedCount = 0;
+      const cardsToSave = [];
       for (const c of cards) {
-        const hasImgTag = (c.front && typeof c.front === 'string' && c.front.includes('<img')) || 
-                          (c.back && typeof c.back === 'string' && c.back.includes('<img')) || 
+        const hasImgTag = (c.front && typeof c.front === 'string' && c.front.includes('<img')) ||
+                          (c.back && typeof c.back === 'string' && c.back.includes('<img')) ||
                           (c.clozeText && typeof c.clozeText === 'string' && c.clozeText.includes('<img'));
-        const needsImageInit = c.imageUrl && (!Array.isArray(c.images) || c.images.length === 0);
+        const needsImageInit = c.imageUrl && c.type !== 'image_occlusion' && (!Array.isArray(c.images) || c.images.length === 0);
         const isCloze = c.type === 'cloze' || (c.clozeText && c.clozeText.trim().length > 0);
         const needsClozeMigration = isCloze && c.clozeMode !== 'hide_one_guess_one';
 
@@ -525,68 +407,14 @@ class StorageService {
           if (needsClozeMigration) {
             cleaned.clozeMode = 'hide_one_guess_one';
           }
-          await this.saveCard(cleaned);
-          updatedCount++;
+          cardsToSave.push(cleaned);
         }
       }
-      if (updatedCount > 0) {
-        console.log(`[Storage] Auto-sanitized ${updatedCount} cards containing attached images or updated cloze settings.`);
+      if (cardsToSave.length > 0) {
+        await this.saveCards(cardsToSave);
       }
     } catch (err) {
       console.warn('[Storage] Error during card image sanitization:', err);
-    }
-  }
-
-  async _purgeLegacyDemoDecks() {
-    try {
-      const legacyGroupIds = ['grp_bio', 'grp_bio_u1', 'grp_bio_u1_l1', 'grp_bio_u2', 'grp_spanish', 'grp_spanish_u1'];
-      const legacyCardIds = ['card_demo_1', 'card_demo_2', 'card_demo_3', 'card_demo_4', 'card_demo_5', 'card_demo_6'];
-
-      if (this.isIndexedDBAvailable && this.db) {
-        for (const gId of legacyGroupIds) {
-          await this._deleteFromStore('groups', gId);
-        }
-        for (const cId of legacyCardIds) {
-          await this._deleteFromStore('cards', cId);
-        }
-        const settings = await this.getSettings();
-        if (settings && Array.isArray(settings.focusedGroupIds)) {
-          const updatedFocus = settings.focusedGroupIds.filter(id => !legacyGroupIds.includes(id));
-          if (updatedFocus.length === 0) {
-            updatedFocus.push('grp_gk');
-          }
-          if (updatedFocus.length !== settings.focusedGroupIds.length) {
-            settings.focusedGroupIds = updatedFocus;
-            await this.saveSettings(settings);
-          }
-        }
-      }
-
-      const lsGroups = localStorage.getItem('fc_groups');
-      if (lsGroups) {
-        const groups = JSON.parse(lsGroups || '[]');
-        const filtered = groups.filter(g => !legacyGroupIds.includes(g.id));
-        localStorage.setItem('fc_groups', JSON.stringify(filtered));
-      }
-      const lsCards = localStorage.getItem('fc_cards');
-      if (lsCards) {
-        const cards = JSON.parse(lsCards || '[]');
-        const filtered = cards.filter(c => !legacyCardIds.includes(c.id));
-        localStorage.setItem('fc_cards', JSON.stringify(filtered));
-      }
-      const lsSettings = localStorage.getItem('fc_settings');
-      if (lsSettings) {
-        const settings = JSON.parse(lsSettings || '{}');
-        if (Array.isArray(settings.focusedGroupIds)) {
-          settings.focusedGroupIds = settings.focusedGroupIds.filter(id => !legacyGroupIds.includes(id));
-          if (settings.focusedGroupIds.length === 0) {
-            settings.focusedGroupIds = ['grp_gk'];
-          }
-          localStorage.setItem('fc_settings', JSON.stringify(settings));
-        }
-      }
-    } catch (e) {
-      console.warn('Failed to purge legacy demo decks:', e);
     }
   }
 
@@ -600,7 +428,7 @@ class StorageService {
     let exportCards = allCards;
 
     if (targetGroupId) {
-      const subgroupIds = await this.getSubgroupIds(targetGroupId);
+      const subgroupIds = getSubgroupIdsSync(targetGroupId, allGroups);
       const targetIds = new Set([targetGroupId, ...subgroupIds]);
       exportGroups = allGroups.filter(g => targetIds.has(g.id));
       exportCards = allCards.filter(c => targetIds.has(c.groupId));
@@ -627,26 +455,21 @@ class StorageService {
 
     const existingGroups = await this.getGroups();
     const existingGroupMap = new Map(existingGroups.map(g => [g.id, g]));
-
-    for (const g of data.groups) {
-      if (mode === 'merge' && existingGroupMap.has(g.id)) {
-        // Keep or overwrite existing
-        await this.saveGroup({ ...existingGroupMap.get(g.id), ...g });
-      } else {
-        await this.saveGroup(g);
-      }
-    }
+    const groupsToSave = data.groups.map(g =>
+      (mode === 'merge' && existingGroupMap.has(g.id))
+        ? { ...existingGroupMap.get(g.id), ...g }
+        : g
+    );
+    await this.saveGroups(groupsToSave);
 
     const existingCards = await this.getCards();
     const existingCardMap = new Map(existingCards.map(c => [c.id, c]));
-
-    for (const c of data.cards) {
-      if (mode === 'merge' && existingCardMap.has(c.id)) {
-        await this.saveCard({ ...existingCardMap.get(c.id), ...c });
-      } else {
-        await this.saveCard(c);
-      }
-    }
+    const cardsToSave = data.cards.map(c =>
+      (mode === 'merge' && existingCardMap.has(c.id))
+        ? { ...existingCardMap.get(c.id), ...c }
+        : c
+    );
+    await this.saveCards(cardsToSave);
 
     if (data.settings && mode === 'replace') {
       await this.saveSettings(data.settings);
@@ -701,6 +524,18 @@ class StorageService {
     });
   }
 
+  _putManyInStore(storeName, items) {
+    return new Promise((resolve, reject) => {
+      const tx = this.db.transaction(storeName, 'readwrite');
+      const store = tx.objectStore(storeName);
+      for (const item of items) {
+        store.put(item);
+      }
+      tx.oncomplete = () => resolve(items);
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
   _deleteFromStore(storeName, key) {
     return new Promise((resolve, reject) => {
       const tx = this.db.transaction(storeName, 'readwrite');
@@ -728,26 +563,17 @@ class StorageService {
       localStorage.setItem('fc_groups', JSON.stringify(groups));
       localStorage.setItem('fc_cards', JSON.stringify(cards));
       localStorage.setItem('fc_settings', JSON.stringify(createDefaultSettings()));
-    } else {
-      const groups = JSON.parse(localStorage.getItem('fc_groups') || '[]');
-      if (!groups.some(g => g.id === 'grp_gk')) {
-        const { gkGroups, gkCards } = getGeneralKnowledgeData();
-        const cards = JSON.parse(localStorage.getItem('fc_cards') || '[]');
-        const settings = JSON.parse(localStorage.getItem('fc_settings') || '{}');
-        localStorage.setItem('fc_groups', JSON.stringify([...gkGroups, ...groups]));
-        localStorage.setItem('fc_cards', JSON.stringify([...gkCards, ...cards]));
-        const focused = Array.isArray(settings.focusedGroupIds) ? [...settings.focusedGroupIds] : [];
-        if (!focused.includes('grp_gk')) {
-          focused.unshift('grp_gk');
-          settings.focusedGroupIds = focused;
-        }
-        localStorage.setItem('fc_settings', JSON.stringify(settings));
-      }
     }
   }
 
-  _lsGetCards() {
-    return JSON.parse(localStorage.getItem('fc_cards') || '[]');
+  _lsGetCards(groupId = null, includeSubgroups = false) {
+    const all = JSON.parse(localStorage.getItem('fc_cards') || '[]');
+    if (!groupId) return all;
+    if (!includeSubgroups) return all.filter(c => c.groupId === groupId);
+    const groups = this._lsGetGroups();
+    const subIds = getSubgroupIdsSync(groupId, groups);
+    subIds.add(groupId);
+    return all.filter(c => subIds.has(c.groupId));
   }
 
   _lsGetCard(id) {

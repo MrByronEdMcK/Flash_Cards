@@ -48,7 +48,6 @@ export class OcclusionEditor {
       img.onload = () => {
         this.image = img;
         this.imgEl.src = url;
-        // Wait for next frame for layout to settle
         requestAnimationFrame(() => {
           this.renderSvg();
           resolve();
@@ -85,7 +84,6 @@ export class OcclusionEditor {
 
   _attachEvents() {
     this.svgEl.addEventListener('mousedown', (e) => {
-      // Check if clicking on an existing box
       const targetGroup = e.target.closest('.occ-box-group');
       if (targetGroup && targetGroup.dataset.boxId) {
         e.stopPropagation();
@@ -191,7 +189,6 @@ export class OcclusionEditor {
             rx="4"
             data-box-id="${box.id}"
           />
-          <!-- Badge tag showing Box # in corner -->
           <rect
             x="${box.x}%"
             y="${box.y}%"
@@ -223,11 +220,6 @@ export class OcclusionEditor {
 
 /**
  * Occlusion Viewer for Study Mode
- * Responsive diagram container that NEVER overflows or clips images.
- * Supports:
- *  1. 'hide_all_guess_one' (Default): All boxes masked on front, target box has ?; answer reveals target.
- *  2. 'hide_all_guess_all': All boxes masked on front; answer reveals all boxes simultaneously.
- *  3. 'hide_one_guess_one': Only target box is masked on front; other diagram labels stay visible.
  */
 export function renderOcclusionStudyViewer(card, isRevealed = false, targetIndex = 0) {
   const imageUrl = card.imageUrl;
@@ -236,9 +228,9 @@ export function renderOcclusionStudyViewer(card, isRevealed = false, targetIndex
 
   return `
     <div class="occlusion-study-container">
-      <img 
-        src="${imageUrl}" 
-        alt="Study Diagram" 
+      <img
+        src="${imageUrl}"
+        alt="Study Diagram"
         class="occlusion-study-image"
       />
       <div class="occlusion-study-overlay">
@@ -248,16 +240,12 @@ export function renderOcclusionStudyViewer(card, isRevealed = false, targetIndex
           let stateClass = '';
           if (mode === 'hide_one_guess_one') {
             if (!isTarget) {
-              // Non-target boxes are left completely open (unmasked) so student can read surrounding context
               return '';
             }
             stateClass = isRevealed ? 'occ-box-revealed target-box' : 'occ-box-masked target-box';
           } else if (mode === 'hide_all_guess_all') {
-            // All boxes masked on front, ALL revealed on back
             stateClass = isRevealed ? 'occ-box-revealed' : 'occ-box-masked';
           } else {
-            // Default: hide_all_guess_one (Classic Anki)
-            // On front: ALL masked. On back: ONLY the target box is revealed, others stay masked!
             if (isRevealed) {
               stateClass = isTarget ? 'occ-box-revealed target-box' : 'occ-box-masked other-box';
             } else {
@@ -268,7 +256,7 @@ export function renderOcclusionStudyViewer(card, isRevealed = false, targetIndex
           const isCurrentlyRevealed = stateClass.includes('occ-box-revealed');
 
           return `
-            <div 
+            <div
               class="occlusion-study-box ${stateClass}"
               data-box-index="${index}"
               data-box-id="${box.id || index}"
@@ -279,23 +267,15 @@ export function renderOcclusionStudyViewer(card, isRevealed = false, targetIndex
                 height: ${box.height}%;
               "
             >
-              <!-- Masked State (Front of card): target shows ?, other boxes are solid clean masks -->
               ${!isCurrentlyRevealed ? `
                 <span class="occ-mask-content">
                   ${(isTarget || mode === 'hide_all_guess_all') ? '<span class="occ-qmark">?</span>' : ''}
                 </span>
               ` : ''}
-
-              <!-- Revealed State (Back of card): 100% empty & clear outline so underlying diagram is completely visible -->
             </div>
           `;
         }).join('')}
       </div>
     </div>
   `;
-}
-
-function escapeHtml(str) {
-  if (!str) return '';
-  return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }

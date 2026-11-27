@@ -781,3 +781,45 @@ body.study-mode-active .app-main-viewport,
   opacity: 0;
   transform: translateX(-50%) translateY(10px);
 }
+
+.study-toast[data-toast-type="success"] {
+  background: var(--success, #38734e);
+  color: #ffffff;
+}
+
+.study-toast[data-toast-type="warning"] {
+  background: var(--warning, #b87320);
+  color: #ffffff;
+}
+
+.study-toast[data-toast-type="danger"] {
+  background: var(--danger, #b83a3a);
+  color: #ffffff;
+}
+
+/* Subtle Keyboard Shortcuts Legend at bottom of Study Arena */
+.study-shortcuts-legend {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  font-size: 0.74rem;
+  color: var(--text-muted);
+  padding-top: 0.15rem;
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.study-shortcuts-legend kbd {
+  display: inline-block;
+  padding: 0.1rem 0.38rem;
+  font-family: var(--font-sans);
+  font-size: 0.7rem;
+  font-weight: 700;
+  color: var(--text-main);
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  box-shadow: 0 1px 0 var(--border-color);
+}

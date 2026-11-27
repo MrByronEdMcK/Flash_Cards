@@ -1,17 +1,16 @@
 /**
  * StudyCards Importers Engine
  * Parses and converts flashcard exports from:
- * - Quizlet (Text, TSV, CSV)
- * - Anki (Notes in Plain Text .txt/.tsv/.csv with HTML & Cloze syntax)
- * - RemNote (Markdown / Text .md/.txt with '::', ':::', ';;', '{{cloze}}')
- * - Brainscape (CSV export)
- * - Cram.com (TSV, CSV)
- * - Knowt (Quizlet text, CSV, JSON)
- * - Universal Delimited (CSV, TSV, Semicolon, Custom)
- * - StudyCards native JSON
+ * - Quizlet & Knowt (Text, TSV, CSV, JSON, Custom Semicolon/Tab/Comma)
+ * - Anki (Notes in Plain Text .txt/.tsv/.csv with full #directive headers, HTML & Cloze syntax)
+ * - Anki Deck Packages (.apkg via ankiPackageImporter.js)
+ * - RemNote (Markdown / Text .md/.txt with '::', ':::', '<>', '<<', ';;', indented bullets, '{{cloze}}', '{({hint})}')
+ * - Spreadsheet CSV / TSV (Excel, Google Sheets, Brainscape, Cram.com)
+ * - Gizmo.ai (Share link, Next.js JSON/HTML, or copied Q&A text)
+ * - StudyCards native JSON backups
  */
 
-import { CARD_TYPES, OCCLUSION_MODES, generateId } from './models.js';
+import { CARD_TYPES, OCCLUSION_MODES } from './models.js';
 
 /**
  * Service metadata and instructional guides for users
@@ -22,7 +21,7 @@ export const IMPORT_SERVICES = {
     name: 'Auto-Detect',
     icon: '✨',
     description: 'Automatically detects the format from file content or extension.',
-    acceptedExts: '.apkg,.txt,.tsv,.csv,.json'
+    acceptedExts: '.apkg,.txt,.tsv,.csv,.md,.json'
   },
   'anki-apkg': {
     id: 'anki-apkg',
@@ -36,31 +35,47 @@ export const IMPORT_SERVICES = {
     id: 'anki',
     name: 'Anki Notes (.txt / .tsv)',
     icon: '🟢',
-    description: 'Supports Anki Plain Text (.txt, .tsv) notes with HTML and cloze deletion syntax.',
-    instructions: 'In Anki: Select your deck ➔ File ➔ Export... ➔ choose "Notes in Plain Text (*.txt)" with "Include HTML" checked. Drag the .txt file here or paste the text directly.',
+    description: 'Supports Anki Plain Text (.txt, .tsv) exports including #directive headers, HTML, and cloze syntax.',
+    instructions: 'In Anki: Select your deck ➔ File ➔ Export... ➔ choose "Notes in Plain Text (*.txt)". Drag the .txt file here or paste the text directly.',
     acceptedExts: '.txt,.tsv,.csv'
+  },
+  quizlet: {
+    id: 'quizlet',
+    name: 'Quizlet / Knowt',
+    icon: '🔵',
+    description: 'Supports Quizlet & Knowt text, TSV, CSV, JSON, and semicolon-separated multi-line exports.',
+    instructions: 'In Quizlet or Knowt: Open your set ➔ click "..." ➔ "Export", then copy the text or download the file. If cards contain multiple lines, choose "Between cards: Semicolon".',
+    acceptedExts: '.txt,.tsv,.csv,.json'
+  },
+  remnote: {
+    id: 'remnote',
+    name: 'RemNote (.md / .txt)',
+    icon: '🟣',
+    description: 'Supports RemNote Markdown & text exports with Basic (::), Reversible (::: or <>), Multiline (;;), and Cloze ({{...}}).',
+    instructions: 'In RemNote: Export your document as Markdown / Text (or copy-paste bullets using Concept :: Answer, Concept ::: Answer, or {{cloze}} syntax).',
+    acceptedExts: '.md,.txt'
+  },
+  csv: {
+    id: 'csv',
+    name: 'Spreadsheet CSV / TSV (Excel, Sheets, Brainscape, Cram)',
+    icon: '📊',
+    description: 'Imports 2- or 3-column CSV/TSV files (Question, Answer, optional Hint/Tags) from Excel, Google Sheets, Brainscape, or Cram.',
+    instructions: 'Upload any .csv or .tsv spreadsheet with Column 1 = Question/Front, Column 2 = Answer/Back, and optional Column 3 = Hint or Tags.',
+    acceptedExts: '.csv,.tsv,.txt'
   },
   gizmo: {
     id: 'gizmo',
     name: 'Gizmo.ai',
     icon: '⚡',
-    description: 'Supports Gizmo.ai decks via share link (e.g. app.gizmo.ai/deck/...) or pasted deck source/text.',
-    instructions: 'Paste your Gizmo deck share link (e.g. https://app.gizmo.ai/deck/...) into the Gizmo link box above and click "Fetch Deck", or paste the deck text or HTML source.',
-    acceptedExts: '.json,.html,.txt'
-  },
-  quizlet: {
-    id: 'quizlet',
-    name: 'Quizlet',
-    icon: '🔵',
-    description: 'Supports Quizlet text, TSV, CSV, and semicolon-separated exports with multi-line cards.',
-    instructions: 'In Quizlet: Open your set ➔ click the "..." menu ➔ "Export", then copy the text or download the file. If cards contain multiple lines, choose "Between cards: Semicolon".',
-    acceptedExts: '.txt,.tsv,.csv'
+    description: 'Supports Gizmo.ai decks via public share link, page source/JSON, or copied deck text.',
+    instructions: 'Paste a public Gizmo deck share link above and click "Fetch Deck", or copy-paste the cards / page source into the Paste Text box.',
+    acceptedExts: '.json,.html,.txt,.csv'
   },
   studycards: {
     id: 'studycards',
-    name: 'StudyCards Backup',
+    name: 'StudyCards Backup (.json)',
     icon: '🎴',
-    description: 'Native StudyCards backup file containing folders, card types, and study settings.',
+    description: 'Native StudyCards backup file containing folders, card types, images, and study settings.',
     instructions: 'Select a .json backup file generated by StudyCards "Export & Backup". Preserves all image occlusion masks, diagrams, and study progress.',
     acceptedExts: '.json'
   }
@@ -93,9 +108,9 @@ Photosynthesis [rev],The biochemical process by which autotrophic organisms conv
 Use for statements, definitions, pathways, lists, and context-dependent facts.
 Syntax: Statement containing {{c1::hidden answer}}.; (or with optional extra note: Statement containing {{c1::hidden answer}}, Optional extra note;)
 
-A. Cloze Numbering Rules & Effects:
+Cloze Numbering Rules & Effects:
 - Independent Deletions (Different Numbers: c1, c2, c3...):
-  Generates SEPARATE flashcards in the review queue. Card 1 tests c1 (while other blanks are hidden), Card 2 tests c2.
+  Generates SEPARATE flashcards in the review queue. Card 1 tests c1 (while other terms remain visible for context), Card 2 tests c2.
   Use when each fact can be recalled separately.
   Example:
   In cellular respiration, {{c1::Glycolysis}} occurs in the cytoplasm, while the {{c2::Krebs cycle}} occurs in the mitochondrial matrix.;
@@ -107,27 +122,9 @@ A. Cloze Numbering Rules & Effects:
   In DNA complementary base pairing, {{c1::Adenine}} pairs with {{c1::Thymine}}, while {{c2::Cytosine}} pairs with {{c2::Guanine}}.;
 
 - Helpful Hints ({{c1::answer::hint}}):
-  Provide a clue inside the blank that appears during review as [ hint ] instead of [...].
+  Provide a clue inside the blank that appears during review as [ hint ] instead of [ ... ].
   Example:
   The primary organ responsible for filtering blood is the {{c1::kidney::organ}}, which excretes {{c2::urea::waste molecule}}.;
-
-B. Cloze Review Modes (Prefix with a tag to set the study behavior):
-- [cloze] or [cloze-one] — Standard "Hide All, Guess One" (Default):
-  All blanks in the sentence are hidden [...]. The student is tested on one cloze index at a time while the others remain masked.
-  Example:
-  [cloze] In human physiology, {{c1::insulin}} is produced by the {{c2::beta cells::cell type}} of the {{c3::pancreas}}.;
-
-- [cloze-all] — "Hide All, Guess All":
-  All blanks in the sentence are hidden [...], and the student must recall ALL blanks at once on a single card.
-  Ideal for complete chemical equations, full reaction pathways, multi-word phrases, or formulas.
-  Example:
-  [cloze-all] Cellular respiration equation: {{c1::C6H12O6}} + {{c2::6 O2}} -> {{c3::6 CO2}} + {{c4::6 H2O}} + {{c5::ATP}}.;
-
-- [cloze-context] — "Hide One, Guess One" (Context Stepping-Stone):
-  Only the active blank is hidden [...]; all other cloze blanks in the sentence remain visible in plain text to provide context.
-  Ideal for complex, dense sentences where seeing surrounding terms is necessary context to solve the target blank.
-  Example:
-  [cloze-context] The {{c1::hypothalamus}} signals the {{c2::pituitary gland}} to release {{c3::TSH}}, which acts on the {{c4::thyroid}}.;
 
 Flashcard Quality Guidelines:
 - Atomic: Each card should test one focused concept or relation.
@@ -146,8 +143,71 @@ export const AI_SAMPLE_CARDS = `What is the primary role of mitochondria in euka
 Photosynthesis [rev],The biochemical process by which autotrophic organisms convert light energy into glucose and oxygen.;
 In human physiology, {{c1::insulin}} is produced by the {{c2::beta cells::cell type}} of the {{c3::pancreas}} to regulate glucose levels.;
 In DNA complementary base pairing, {{c1::Adenine}} binds with {{c1::Thymine}}, while {{c2::Cytosine}} binds with {{c2::Guanine}}.;
-[cloze-all] Cellular respiration equation: {{c1::C6H12O6}} + {{c2::6 O2}} -> {{c3::6 CO2}} + {{c4::6 H2O}} + {{c5::ATP}}.;
-[cloze-context] The {{c1::hypothalamus}} signals the {{c2::pituitary gland}} to release {{c3::TSH}}, which stimulates the {{c4::thyroid}}.;`;
+The {{c1::hypothalamus}} signals the {{c2::pituitary gland}} to release {{c3::TSH}}, which stimulates the {{c4::thyroid}}.;`;
+
+/**
+ * Parse Anki plain-text header directives (#separator, #html, #tags column, #guid column, #notetype column, #deck column, #deck, #notetype)
+ */
+export function parseAnkiHeaderDirectives(text) {
+  const cleanText = (text || '').replace(/^\uFEFF/, '').trim();
+  const lines = cleanText.split(/\r?\n/);
+  const contentLines = [];
+
+  const directives = {
+    separator: null,
+    html: true,
+    guidCol: null,
+    notetypeCol: null,
+    deckCol: null,
+    tagsCol: null,
+    deckName: null,
+    notetypeName: null,
+    contentText: ''
+  };
+
+  let inHeader = true;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (inHeader && trimmed.startsWith('#')) {
+      const colonIdx = trimmed.indexOf(':');
+      if (colonIdx !== -1) {
+        const key = trimmed.slice(1, colonIdx).trim().toLowerCase();
+        const val = trimmed.slice(colonIdx + 1).trim();
+        const valLower = val.toLowerCase();
+
+        if (key === 'separator') {
+          if (valLower === 'tab' || valLower === '\\t') directives.separator = '\t';
+          else if (valLower === 'comma' || valLower === ',') directives.separator = ',';
+          else if (valLower === 'semicolon' || valLower === ';') directives.separator = ';';
+          else if (valLower === 'pipe' || valLower === '|') directives.separator = '|';
+          else if (valLower === 'colon' || valLower === ':') directives.separator = ':';
+          else if (valLower === 'space') directives.separator = ' ';
+          else if (val.length === 1) directives.separator = val;
+        } else if (key === 'html') {
+          directives.html = valLower !== 'false';
+        } else if (key === 'guid column') {
+          directives.guidCol = parseInt(val, 10) || null;
+        } else if (key === 'notetype column') {
+          directives.notetypeCol = parseInt(val, 10) || null;
+        } else if (key === 'deck column') {
+          directives.deckCol = parseInt(val, 10) || null;
+        } else if (key === 'tags column') {
+          directives.tagsCol = parseInt(val, 10) || null;
+        } else if (key === 'deck') {
+          directives.deckName = val;
+        } else if (key === 'notetype') {
+          directives.notetypeName = val;
+        }
+      }
+      continue;
+    }
+    inHeader = false;
+    contentLines.push(line);
+  }
+
+  directives.contentText = contentLines.join('\n');
+  return directives;
+}
 
 /**
  * Robust RFC-4180 CSV / TSV Parser
@@ -156,53 +216,28 @@ In DNA complementary base pairing, {{c1::Adenine}} binds with {{c1::Thymine}}, w
 export function parseDelimitedRows(text, delimiter = null) {
   if (!text) return [];
 
-  // Strip UTF-8 BOM if present
-  let cleanText = text.replace(/^\uFEFF/, '').trim();
-
-  // Strip Anki comment lines at start (e.g. #separator:tab, #html:true, #tags column:3)
-  const lines = cleanText.split(/\r?\n/);
-  const contentLines = [];
-  let ankiDetectedSep = null;
-
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (trimmed.startsWith('#separator:')) {
-      const sepName = trimmed.replace('#separator:', '').trim().toLowerCase();
-      if (sepName === 'tab' || sepName === '\\t') ankiDetectedSep = '\t';
-      else if (sepName === 'comma' || sepName === ',') ankiDetectedSep = ',';
-      else if (sepName === 'semicolon' || sepName === ';') ankiDetectedSep = ';';
-    } else if (trimmed.startsWith('#')) {
-      // skip other comment headers
-      continue;
-    } else {
-      contentLines.push(line);
-    }
-  }
-
-  cleanText = contentLines.join('\n');
+  const directives = parseAnkiHeaderDirectives(text);
+  const cleanText = directives.contentText;
   if (!cleanText.trim()) return [];
 
-  // Auto-detect delimiter if not forced
   if (!delimiter) {
-    if (ankiDetectedSep) {
-      delimiter = ankiDetectedSep;
+    if (directives.separator) {
+      delimiter = directives.separator;
     } else {
-      // Count delimiters in first few lines
       const sample = cleanText.split('\n').slice(0, 5).join('\n');
       const tabCount = (sample.match(/\t/g) || []).length;
       const commaCount = (sample.match(/,/g) || []).length;
       const semiCount = (sample.match(/;/g) || []).length;
       const pipeCount = (sample.match(/\|/g) || []).length;
 
-      if (tabCount >= 2 && tabCount >= commaCount) delimiter = '\t';
-      else if (commaCount >= 2) delimiter = ',';
-      else if (semiCount >= 2) delimiter = ';';
-      else if (pipeCount >= 2) delimiter = '|';
-      else delimiter = '\t'; // default to tab
+      if (tabCount >= 1 && tabCount >= commaCount) delimiter = '\t';
+      else if (commaCount >= 1) delimiter = ',';
+      else if (semiCount >= 1) delimiter = ';';
+      else if (pipeCount >= 1) delimiter = '|';
+      else delimiter = '\t';
     }
   }
 
-  // Tokenize rows and fields
   const rows = [];
   let currentRow = [];
   let currentField = '';
@@ -230,9 +265,15 @@ export function parseDelimitedRows(text, delimiter = null) {
       }
     } else {
       if (char === '"') {
-        inQuotes = true;
-        i++;
-        continue;
+        if (currentField.length === 0) {
+          inQuotes = true;
+          i++;
+          continue;
+        } else {
+          currentField += char;
+          i++;
+          continue;
+        }
       } else if (char === delimiter) {
         currentRow.push(currentField);
         currentField = '';
@@ -325,16 +366,14 @@ export function convertAnkiHtmlCloze(frontHtml, backHtml = '') {
 
   let workFront = frontHtml;
 
-  // 1. Replace active cloze spans
   const activeRegex = /<span\b(?=[^>]*?\bclass=["']cloze["'])([^>]*)>(.*?)<\/span>/gi;
   workFront = workFront.replace(activeRegex, (_, attrs, innerContent) => {
     const ordMatch = attrs.match(/data-ordinal=["']?(\d+)["']?/i);
     const ordinal = ordMatch ? ordMatch[1] : '1';
 
     const clozeValMatch = attrs.match(/data-cloze=["']([^"']*)["']/i);
-    let clozeVal = clozeValMatch ? decodeHtmlEntities(clozeValMatch[1]) : decodeHtmlEntities(innerContent);
+    const clozeVal = clozeValMatch ? decodeHtmlEntities(clozeValMatch[1]) : decodeHtmlEntities(innerContent);
 
-    // Extract hint if inner content has custom hint brackets, e.g. [ hint text ]
     let hint = '';
     const trimmedInner = (innerContent || '').trim();
     if (trimmedInner && trimmedInner !== '[...]' && trimmedInner !== '...' && trimmedInner !== '[]') {
@@ -351,17 +390,14 @@ export function convertAnkiHtmlCloze(frontHtml, backHtml = '') {
     return `{{c${ordinal}::${clozeVal}}}`;
   });
 
-  // 2. Unwrap inactive cloze spans: <span class="cloze-inactive" ...>content</span> -> content
   const inactiveRegex = /<span\b(?=[^>]*?\bclass=["']cloze-inactive["'])[^>]*>(.*?)<\/span>/gi;
   workFront = workFront.replace(inactiveRegex, '$1');
 
-  // 3. Clean remaining HTML tags in front
   const cleanFront = cleanHtml(workFront);
 
-  // 4. Process back extra notes
   let cleanBack = '';
   if (backHtml) {
-    let workBack = backHtml
+    const workBack = backHtml
       .replace(activeRegex, '$2')
       .replace(inactiveRegex, '$1');
     cleanBack = cleanHtml(workBack);
@@ -374,20 +410,25 @@ export function convertAnkiHtmlCloze(frontHtml, backHtml = '') {
 }
 
 /**
- * Detect Cloze deletion syntax (e.g. {{c1::answer}} or {{answer}})
+ * Detect Cloze deletion syntax:
+ * - Anki-style: {{c1::answer}} or {{c1::answer::hint}}
+ * - RemNote with hint: {{answer}}{({hint})}
+ * - RemNote / simple cloze: {{answer}}
  */
 function detectCloze(text) {
   if (!text) return null;
-  // Anki-style {{c1::answer}} or {{c1::answer::hint}}
-  if (/\{\{c\d+::.*?\}\}/i.test(text)) {
-    return text;
+  let normalized = text;
+
+  // Convert RemNote cloze hint syntax {{answer}}{({hint})} -> {{answer::hint}}
+  normalized = normalized.replace(/\{\{([^{}]+?)\}\}\s*\{\(\{([^{}()]+?)\}\)\}/g, '{{$1::$2}}');
+
+  if (/\{\{c\d+::.*?\}\}/i.test(normalized)) {
+    return normalized;
   }
-  // RemNote or simple cloze {{answer}}
-  if (/\{\{[^{}]+?\}\}/.test(text)) {
+  if (/\{\{[^{}]+?\}\}/.test(normalized)) {
     let clozeIdx = 1;
-    // Normalize simple {{answer}} to {{c1::answer}}
-    return text.replace(/\{\{([^{}]+?)\}\}/g, (_, match) => {
-      if (match.startsWith('c') && match.includes('::')) return `{{${match}}}`;
+    return normalized.replace(/\{\{([^{}]+?)\}\}/g, (_, match) => {
+      if (/^c\d+::/i.test(match)) return `{{${match}}}`;
       const res = `{{c${clozeIdx}::${match}}}`;
       clozeIdx++;
       return res;
@@ -398,50 +439,30 @@ function detectCloze(text) {
 
 /**
  * Detect card type and clean content for Basic, Reversible, and Cloze cards.
- * Recognizes:
- * - Reversible markers: [rev], [reversible], (rev), (reversible), or ' <-> ' / ' <=> '
- * - Cloze deletions: {{c1::answer}} or {{answer}}
- * - Cleans HTML tags and returns normalized card structure.
  */
 export function analyzeCardTypeAndContent(frontRaw, backRaw = '') {
   let front = (frontRaw || '').trim();
   let back = (backRaw || '').trim();
   let type = CARD_TYPES.BASIC;
   let clozeText = '';
-  let clozeMode = OCCLUSION_MODES.HIDE_ONE_GUESS_ONE;
+  const clozeMode = OCCLUSION_MODES.HIDE_ONE_GUESS_ONE;
 
-  // 1. Remove Markdown code block backticks if present
   front = front.replace(/^`{1,3}|`{1,3}$/g, '').trim();
   back = back.replace(/^`{1,3}|`{1,3}$/g, '').trim();
 
-  // 2. Check for explicit card type prefixes like [Basic]
   if (/^\[basic\]\s*/i.test(front)) {
     front = front.replace(/^\[basic\]\s*/i, '').trim();
   }
 
-  // 3. Cloze mode markers & tags (e.g. [cloze-all], [guess-all], [cloze-context], [hide-one], [cloze])
-  const clozeAllRegex = /\[(?:cloze[-:]?all|guess[-:]?all|all[-:]?cloze|hide[-_]all[-_]guess[-_]all)\]|\((?:cloze[-:]?all|guess[-:]?all|all[-:]?cloze)\)/gi;
-  const clozeContextRegex = /\[(?:cloze[-:]?(?:context|one[-_]context)|hide[-:]?one(?:[-_]guess[-_]one)?|cloze[-_]one[-_]guess[-_]one)\]|\((?:cloze[-:]?context|hide[-:]?one)\)/gi;
-  const clozeStandardRegex = /\[(?:cloze|cloze[-:]?one|hide[-_]all[-_]guess[-_]one)\]|\((?:cloze|cloze[-:]?one)\)/gi;
-
-  if (clozeAllRegex.test(front) || clozeAllRegex.test(back)) {
+  // Strip any legacy cloze mode tags
+  const clozeTagRegex = /\[(?:cloze(?:[-:](?:all|one|context|one[-_]context))?|guess[-:]?all|all[-:]?cloze|hide[-_](?:all|one)[-_]guess[-_](?:all|one)|hide[-:]?one)\]|\((?:cloze(?:[-:](?:all|one|context))?|guess[-:]?all|all[-:]?cloze|hide[-:]?one)\)/gi;
+  if (clozeTagRegex.test(front) || clozeTagRegex.test(back)) {
     type = CARD_TYPES.CLOZE;
-    clozeMode = OCCLUSION_MODES.HIDE_ONE_GUESS_ONE;
-    front = front.replace(clozeAllRegex, '').trim();
-    back = back.replace(clozeAllRegex, '').trim();
-  } else if (clozeContextRegex.test(front) || clozeContextRegex.test(back)) {
-    type = CARD_TYPES.CLOZE;
-    clozeMode = OCCLUSION_MODES.HIDE_ONE_GUESS_ONE;
-    front = front.replace(clozeContextRegex, '').trim();
-    back = back.replace(clozeContextRegex, '').trim();
-  } else if (clozeStandardRegex.test(front) || clozeStandardRegex.test(back)) {
-    type = CARD_TYPES.CLOZE;
-    clozeMode = OCCLUSION_MODES.HIDE_ONE_GUESS_ONE;
-    front = front.replace(clozeStandardRegex, '').trim();
-    back = back.replace(clozeStandardRegex, '').trim();
+    front = front.replace(clozeTagRegex, '').trim();
+    back = back.replace(clozeTagRegex, '').trim();
   }
 
-  // 4. Check for Reversible markers: [rev], [reversible], (rev), (reversible)
+  // Check for Reversible markers: [rev], [reversible], (rev), (reversible)
   const revRegex = /\[(?:rev|reversible)\]|\((?:rev|reversible)\)/i;
   if (revRegex.test(front) || revRegex.test(back)) {
     type = CARD_TYPES.REVERSIBLE;
@@ -458,20 +479,18 @@ export function analyzeCardTypeAndContent(frontRaw, backRaw = '') {
     type = CARD_TYPES.REVERSIBLE;
   }
 
-  // 5. Check for Cloze deletion in front or back if not already detected as reversible
+  // Check for Cloze deletion in front or back
   if (type !== CARD_TYPES.REVERSIBLE) {
     const clozeInFront = detectCloze(front);
     const clozeInBack = detectCloze(back);
 
     if (clozeInFront && clozeInBack) {
-      // Both front and back contain cloze deletions: sentence was split by internal punctuation
       type = CARD_TYPES.CLOZE;
       const combined = `${front}, ${back}`;
       clozeText = detectCloze(combined) || combined;
       front = clozeText;
       back = '';
     } else if (clozeInBack && !clozeInFront && !front.endsWith('?')) {
-      // Back contains cloze but front was an introductory clause split by comma (e.g. "In human physiology, ...")
       type = CARD_TYPES.CLOZE;
       const combined = `${front}, ${back}`;
       clozeText = detectCloze(combined) || combined;
@@ -502,7 +521,11 @@ export function analyzeCardTypeAndContent(frontRaw, backRaw = '') {
  */
 export function autoDetectService(text, filename = '') {
   const ext = filename ? filename.toLowerCase().split('.').pop() : '';
-  const trimmed = text.trim();
+  const trimmed = (text || '').trim();
+
+  if (ext === 'apkg') {
+    return 'anki-apkg';
+  }
 
   // 1. Gizmo.ai (Share URL or Gizmo HTML/JSON signature)
   if (
@@ -512,34 +535,49 @@ export function autoDetectService(text, filename = '') {
     return 'gizmo';
   }
 
-  // 2. JSON
-  if (ext === 'json' || (trimmed.startsWith('{') && trimmed.endsWith('}'))) {
+  // 2. JSON (StudyCards backup or Knowt JSON)
+  if (ext === 'json' || (trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
     try {
       const parsed = JSON.parse(trimmed);
-      if (parsed.cards && parsed.groups) return 'studycards';
+      if (parsed && Array.isArray(parsed.cards) && Array.isArray(parsed.groups)) {
+        return 'studycards';
+      }
+      if (Array.isArray(parsed) || parsed.terms || parsed.flashcards || parsed.cards) {
+        return 'knowt';
+      }
     } catch (e) {
-      // not valid JSON
+      // Not valid JSON
     }
   }
 
-  // 3. Anki Comments, APKG extension, or Anki HTML Signatures
-  if (ext === 'apkg') {
-    return 'anki-apkg';
-  }
-
+  // 3. Anki directives or Anki HTML Signatures
   if (
-    trimmed.startsWith('#separator:') ||
-    trimmed.startsWith('#html:') ||
-    trimmed.startsWith('#tags column:') ||
+    /^#(separator|html|tags column|guid column|notetype|deck)\b/im.test(trimmed) ||
     trimmed.includes('data-cloze=') ||
     trimmed.includes('class="cloze"') ||
-    trimmed.includes('class=\'cloze\'') ||
+    trimmed.includes("class='cloze'") ||
     trimmed.includes('io-wrapper')
   ) {
     return 'anki';
   }
 
-  // 4. Quizlet or Semicolon/Tab/Comma-separated text
+  // 4. RemNote (.md or lines with ::, :::, <>, <<, ;;, or {({hint})})
+  const sampleLines = trimmed.split(/\r?\n/).slice(0, 15);
+  const remnoteHits = sampleLines.filter(l => {
+    // Exclude {{c1::...}} when checking for RemNote's ' :: ' separator
+    const withoutCloze = l.replace(/\{\{c\d+::[^}]*\}\}/gi, '');
+    return /\s:::\s|\s::\s|\s<>\s|\s<<\s|;;\s*$|\{\(\{.*?\}\)\}/.test(withoutCloze);
+  }).length;
+  if (ext === 'md' || remnoteHits >= 1) {
+    return 'remnote';
+  }
+
+  // 5. CSV file extension or CSV header row
+  if (ext === 'csv') {
+    return 'csv';
+  }
+
+  // 6. Default to Quizlet / Universal text parser
   return 'quizlet';
 }
 
@@ -562,25 +600,38 @@ export function parseImport(rawText, serviceId = 'auto', options = {}) {
     case 'studycards':
       result = parseStudyCardsJson(rawText);
       break;
-    case 'quizlet':
-      result = parseQuizlet(rawText, options);
-      break;
     case 'anki':
     case 'anki-apkg':
       result = parseAnki(rawText);
       break;
+    case 'remnote':
+      result = parseRemNote(rawText);
+      break;
+    case 'csv':
+    case 'delimited':
+      result = parseDelimited(rawText, options);
+      break;
+    case 'brainscape':
+      result = parseBrainscape(rawText);
+      break;
+    case 'cram':
+      result = parseCram(rawText);
+      break;
+    case 'knowt':
+      result = parseKnowt(rawText, options);
+      break;
+    case 'quizlet':
     default:
       result = parseQuizlet(rawText, options);
       break;
   }
 
-  // Suggest deck name from filename or options if available
   if (options && options.deckName && (!result.deckName || result.deckName.includes('Deck'))) {
     result.deckName = options.deckName;
   } else if (filename) {
     const baseName = filename.split(/[\\/]/).pop() || filename;
     const cleanName = baseName.replace(/\.[^/.]+$/, '').replace(/[_-]/g, ' ').trim();
-    if (cleanName && (!result.deckName || result.deckName === 'Imported Deck')) {
+    if (cleanName && (!result.deckName || result.deckName.endsWith('Deck'))) {
       result.deckName = cleanName.charAt(0).toUpperCase() + cleanName.slice(1);
     }
   }
@@ -593,17 +644,13 @@ export const parseImportData = (rawText, serviceId = 'auto', filename = '') =>
 
 /**
  * Detect Quizlet separators (card separator and term/definition separator)
- * Auto-detects whether cards are separated by semicolon (;) or newline (\n),
- * and whether fields are separated by comma (,) or tab (\t).
  */
 export function detectQuizletSeparators(text, preferredCardSep = null, preferredFieldSep = null) {
   let cardSep = preferredCardSep && preferredCardSep !== 'auto' ? preferredCardSep : null;
   let fieldSep = preferredFieldSep && preferredFieldSep !== 'auto' ? preferredFieldSep : null;
 
-  const clean = text.replace(/^\uFEFF/, '').trim();
+  const clean = (text || '').replace(/^\uFEFF/, '').trim();
   const semiCount = (clean.match(/;/g) || []).length;
-  const tabCount = (clean.match(/\t/g) || []).length;
-  const commaCount = (clean.match(/,/g) || []).length;
 
   if (!cardSep) {
     if (semiCount >= 2) {
@@ -619,7 +666,6 @@ export function detectQuizletSeparators(text, preferredCardSep = null, preferred
       const lineValidHits = Math.max(lineCommaHits, lineTabHits);
       const lineRatio = lines.length > 0 ? lineValidHits / lines.length : 0;
 
-      // If semicolon splitting gives a higher proportion of valid cards or ends with ';'
       if (semiRatio >= 0.6 && (semiRatio > lineRatio || clean.endsWith(';'))) {
         cardSep = ';';
       } else {
@@ -636,14 +682,13 @@ export function detectQuizletSeparators(text, preferredCardSep = null, preferred
       const tabHits = chunks.filter(c => c.includes('\t')).length;
       const commaHits = chunks.filter(c => c.includes(',')).length;
       if (tabHits >= commaHits && tabHits > 0) fieldSep = '\t';
-      else if (commaHits > 0) fieldSep = ',';
       else fieldSep = ',';
     } else {
       const sample = clean.split(/\r?\n/).slice(0, 10).join('\n');
       const sampleTabs = (sample.match(/\t/g) || []).length;
       const sampleCommas = (sample.match(/,/g) || []).length;
-      if (sampleTabs >= 2 && sampleTabs >= sampleCommas) fieldSep = '\t';
-      else if (sampleCommas >= 2) fieldSep = ',';
+      if (sampleTabs >= 1 && sampleTabs >= sampleCommas) fieldSep = '\t';
+      else if (sampleCommas >= 1) fieldSep = ',';
       else fieldSep = '\t';
     }
   }
@@ -652,14 +697,24 @@ export function detectQuizletSeparators(text, preferredCardSep = null, preferred
 }
 
 /**
- * 1. Parse Quizlet Export
- * Supports both standard newline-separated exports and semicolon-separated exports
- * (commonly used when cards contain multi-line text, lists, and bullet points).
+ * 1. Parse Quizlet / Knowt Export
  */
 export function parseQuizlet(text, options = {}) {
-  const cleanText = text.replace(/^\uFEFF/, '').trim();
+  const cleanText = (text || '').replace(/^\uFEFF/, '').trim();
   if (!cleanText) {
     return buildResult('Quizlet', [], [], 0);
+  }
+
+  // If user pasted Knowt JSON into Quizlet/Knowt mode
+  if ((cleanText.startsWith('{') && cleanText.endsWith('}')) || (cleanText.startsWith('[') && cleanText.endsWith(']'))) {
+    try {
+      const parsedJson = JSON.parse(cleanText);
+      if (Array.isArray(parsedJson) || parsedJson.terms || parsedJson.cards || parsedJson.flashcards) {
+        return parseKnowt(cleanText, options);
+      }
+    } catch (e) {
+      // Not JSON, proceed with text parsing
+    }
   }
 
   const { cardSeparator, fieldSeparator } = detectQuizletSeparators(
@@ -669,8 +724,6 @@ export function parseQuizlet(text, options = {}) {
   );
 
   if (cardSeparator === ';') {
-    // Semicolon-separated cards (Quizlet export with "Between cards: Semicolon")
-    // Correctly preserves newlines, bullet lists, and multi-line answers within cards
     const rawChunks = cleanText.split(';');
     const cards = [];
     const warnings = [];
@@ -683,10 +736,6 @@ export function parseQuizlet(text, options = {}) {
 
       if (chunk.includes(fieldSeparator)) {
         let sepIdx = -1;
-
-        // Smart delimiter boundary:
-        // If chunk contains cloze deletions and field separator is comma, any true field separator
-        // must come AFTER the last cloze bracket '}}', or after '?'
         const hasCloze = /\{\{(?:c\d+::|[^{}]+?\}\})/i.test(chunk);
         if (hasCloze && fieldSeparator === ',') {
           if (chunk.includes('?' + fieldSeparator)) {
@@ -695,11 +744,7 @@ export function parseQuizlet(text, options = {}) {
             const lastClozeIdx = chunk.lastIndexOf('}}');
             if (lastClozeIdx !== -1) {
               const commaAfterLastCloze = chunk.indexOf(',', lastClozeIdx + 2);
-              if (commaAfterLastCloze !== -1) {
-                sepIdx = commaAfterLastCloze;
-              } else {
-                sepIdx = -1;
-              }
+              sepIdx = commaAfterLastCloze !== -1 ? commaAfterLastCloze : -1;
             }
           }
         } else if (chunk.includes('?' + fieldSeparator)) {
@@ -711,7 +756,6 @@ export function parseQuizlet(text, options = {}) {
         }
 
         if (sepIdx === -1) {
-          // No field separator dividing Q and A (e.g. whole chunk is a cloze statement with internal commas)
           const analyzed = analyzeCardTypeAndContent(chunk, '');
           if (analyzed.type === CARD_TYPES.CLOZE) {
             cards.push({
@@ -776,8 +820,6 @@ export function parseQuizlet(text, options = {}) {
           sourceLine: lineNum
         });
       } else {
-        // Chunk does not contain fieldSeparator:
-        // Check if it's a standalone cloze deletion card!
         const analyzed = analyzeCardTypeAndContent(chunk, '');
         if (analyzed.type === CARD_TYPES.CLOZE) {
           cards.push({
@@ -793,7 +835,6 @@ export function parseQuizlet(text, options = {}) {
         } else if (cards.length > 0) {
           cards[cards.length - 1].back += '; ' + cleanHtml(chunk);
         } else {
-          // If it looks like a conversational header/commentary from AI (e.g. "Here are your cards:"), skip without error
           if (/^(?:here are|flashcards|certainly|study cards|notes)/i.test(chunk)) {
             continue;
           }
@@ -821,7 +862,7 @@ export function parseQuizlet(text, options = {}) {
   for (const row of rows) {
     lineNum++;
     if (!row || row.length === 0 || (row.length === 1 && !row[0].trim())) {
-      continue; // empty line
+      continue;
     }
 
     const front = (row[0] || '').trim();
@@ -872,12 +913,23 @@ export function parseQuizlet(text, options = {}) {
 
 /**
  * 2. Parse Anki Plain Text / Notes
+ * Supports Anki 2.1.54+ / 23.10+ / 24.x header directives (#separator, #guid column, #notetype column, #deck column, #tags column, #deck, #notetype)
  */
 export function parseAnki(text) {
-  const rows = parseDelimitedRows(text, '\t');
+  const directives = parseAnkiHeaderDirectives(text);
+  const sep = directives.separator || '\t';
+  const rows = parseDelimitedRows(directives.contentText, sep);
   const cards = [];
   const warnings = [];
   let lineNum = 0;
+  let detectedDeckName = directives.deckName || null;
+
+  // Build set of 0-indexed metadata columns to exclude from note content fields
+  const metaCols = new Set();
+  if (directives.guidCol && directives.guidCol > 0) metaCols.add(directives.guidCol - 1);
+  if (directives.notetypeCol && directives.notetypeCol > 0) metaCols.add(directives.notetypeCol - 1);
+  if (directives.deckCol && directives.deckCol > 0) metaCols.add(directives.deckCol - 1);
+  if (directives.tagsCol && directives.tagsCol > 0) metaCols.add(directives.tagsCol - 1);
 
   for (const row of rows) {
     lineNum++;
@@ -885,14 +937,35 @@ export function parseAnki(text) {
       continue;
     }
 
-    const field1 = (row[0] || '').trim();
-    const field2 = row.length > 1 ? (row[1] || '').trim() : '';
-    const field3 = row.length > 2 ? (row[2] || '').trim() : '';
-    const rawTags = field3 ? field3.split(/\s+/).filter(Boolean) : ['anki'];
+    // Extract metadata from designated directive columns if present
+    let rowNoteType = directives.notetypeName || '';
+    if (directives.notetypeCol && row[directives.notetypeCol - 1]) {
+      rowNoteType = row[directives.notetypeCol - 1].trim();
+    }
+
+    if (!detectedDeckName && directives.deckCol && row[directives.deckCol - 1]) {
+      detectedDeckName = row[directives.deckCol - 1].trim();
+    }
+
+    let rawTagsStr = '';
+    if (directives.tagsCol && row[directives.tagsCol - 1] !== undefined) {
+      rawTagsStr = (row[directives.tagsCol - 1] || '').trim();
+    }
+
+    // Collect actual content fields (excluding metadata columns)
+    const contentFields = row.filter((_, idx) => !metaCols.has(idx));
+    const field1 = (contentFields[0] || '').trim();
+    const field2 = contentFields.length > 1 ? (contentFields[1] || '').trim() : '';
+    const field3 = (!directives.tagsCol && contentFields.length > 2) ? (contentFields[2] || '').trim() : '';
+
+    if (!rawTagsStr && field3) {
+      rawTagsStr = field3;
+    }
+    const rawTags = rawTagsStr ? rawTagsStr.split(/\s+/).filter(Boolean) : ['anki'];
 
     if (!field1 && !field2) continue;
 
-    // 1. Anki Image Occlusion HTML (e.g. from Image Occlusion Enhanced note type)
+    // 1. Anki Image Occlusion HTML
     if (field1.includes('io-wrapper') || field1.includes('io-overlay') || field1.includes('-ao-')) {
       const headerMatch = field1.match(/<div\s+id=["']io-header["']>([\s\S]*?)<\/div>/i);
       const footerMatch = field1.match(/<div\s+id=["']io-footer["']>([\s\S]*?)<\/div>/i);
@@ -926,11 +999,11 @@ export function parseAnki(text) {
 
         cards.push({
           front: frontLabel,
-          back: back,
+          back,
           hint: '',
           tags: [...rawTags, 'anki-cloze'],
           type: CARD_TYPES.CLOZE,
-          clozeText: clozeText,
+          clozeText,
           clozeMode: OCCLUSION_MODES.HIDE_ONE_GUESS_ONE,
           sourceLine: lineNum
         });
@@ -940,7 +1013,7 @@ export function parseAnki(text) {
 
     // 3. Standard Anki Cloze syntax {{c1::answer}}
     const clozeField1 = detectCloze(field1);
-    if (clozeField1) {
+    if (clozeField1 || /cloze/i.test(rowNoteType)) {
       const analyzed = analyzeCardTypeAndContent(field1, field2);
       cards.push({
         front: cleanHtml(analyzed.front || field1),
@@ -948,14 +1021,14 @@ export function parseAnki(text) {
         hint: '',
         tags: [...rawTags, 'anki-cloze'],
         type: CARD_TYPES.CLOZE,
-        clozeText: analyzed.clozeText || clozeField1,
-        clozeMode: analyzed.clozeMode || OCCLUSION_MODES.HIDE_ONE_GUESS_ONE,
+        clozeText: analyzed.clozeText || clozeField1 || cleanHtml(field1),
+        clozeMode: OCCLUSION_MODES.HIDE_ONE_GUESS_ONE,
         sourceLine: lineNum
       });
       continue;
     }
 
-    // 4. Standard Basic Anki card
+    // 4. Standard Basic or Reversible Anki card
     if (!field1) {
       warnings.push({ line: lineNum, reason: 'Missing question (Front is empty)', rawSnippet: field2.substring(0, 40) });
       continue;
@@ -965,25 +1038,39 @@ export function parseAnki(text) {
       continue;
     }
 
+    const isReversedNoteType = /reversed|reversible/i.test(rowNoteType);
+    const analyzed = analyzeCardTypeAndContent(field1, field2);
+
     cards.push({
-      front: cleanHtml(field1),
-      back: cleanHtml(field2),
+      front: analyzed.front || cleanHtml(field1),
+      back: analyzed.back || cleanHtml(field2),
       hint: '',
       tags: rawTags,
-      type: CARD_TYPES.BASIC,
-      clozeText: '',
+      type: isReversedNoteType ? CARD_TYPES.REVERSIBLE : analyzed.type,
+      clozeText: analyzed.clozeText || '',
       sourceLine: lineNum
     });
   }
 
-  return buildResult('Anki', cards, warnings, rows.length);
+  const res = buildResult('Anki', cards, warnings, rows.length);
+  if (detectedDeckName) {
+    const parts = detectedDeckName.split('::').map(s => s.trim()).filter(Boolean);
+    res.deckName = parts[parts.length - 1] || detectedDeckName;
+  }
+  return res;
 }
 
 /**
  * 3. Parse RemNote Markdown / Text
+ * Supports:
+ * - Concept :: Definition (Basic)
+ * - Concept ::: Definition or Concept <> Definition (Reversible)
+ * - Definition << Concept (Backward card)
+ * - Concept ;; or Concept :: at end of line followed by indented bullets (Multi-line card)
+ * - Text with {{cloze}} or {{cloze}}{({hint})} or {{c1::cloze}}
  */
 export function parseRemNote(text) {
-  const lines = text.split(/\r?\n/);
+  const lines = (text || '').replace(/^\uFEFF/, '').split(/\r?\n/);
   const cards = [];
   const warnings = [];
   let lineNum = 0;
@@ -991,50 +1078,64 @@ export function parseRemNote(text) {
   let multilineQuestion = null;
   let multilineBuffer = [];
   let multilineStart = 0;
+  let multilineBaseIndent = -1;
+
+  const flushMultiline = () => {
+    if (multilineQuestion !== null && multilineBuffer.length > 0) {
+      cards.push({
+        front: cleanHtml(multilineQuestion),
+        back: cleanHtml(multilineBuffer.join('\n')),
+        hint: '',
+        tags: ['remnote'],
+        type: CARD_TYPES.BASIC,
+        clozeText: '',
+        sourceLine: multilineStart
+      });
+    }
+    multilineQuestion = null;
+    multilineBuffer = [];
+    multilineBaseIndent = -1;
+  };
 
   for (let i = 0; i < lines.length; i++) {
     const rawLine = lines[i];
     lineNum = i + 1;
+    const indent = (rawLine.match(/^\s*/) || [''])[0].length;
     const line = rawLine.trim();
 
     if (!line) continue;
 
-    // Handle multiline continuation (after ';;')
+    // Handle active multiline card continuation
     if (multilineQuestion !== null) {
-      if (line.includes('::') || line.endsWith(';;')) {
-        // End multiline and process previous
-        if (multilineBuffer.length > 0) {
-          cards.push({
-            front: cleanHtml(multilineQuestion),
-            back: cleanHtml(multilineBuffer.join('\n')),
-            hint: '',
-            tags: ['remnote'],
-            type: CARD_TYPES.BASIC,
-            clozeText: '',
-            sourceLine: multilineStart
-          });
-        }
-        multilineQuestion = null;
-        multilineBuffer = [];
-      } else {
-        multilineBuffer.push(line);
+      const hasInlineCardOp = /\s(?::::|::|<>|<<)\s|(?:;;|::)\s*$/.test(line.replace(/\{\{c\d+::[^}]*\}\}/gi, ''));
+      const isIndentedChild = multilineBaseIndent >= 0 && indent > multilineBaseIndent;
+
+      if (!hasInlineCardOp && (isIndentedChild || multilineBaseIndent === -1)) {
+        multilineBuffer.push(line.replace(/^[-*•]\s*/, ''));
         continue;
+      } else {
+        flushMultiline();
       }
     }
 
-    // Multiline trigger (ends with ';;')
-    if (line.endsWith(';;') && !line.includes('::')) {
-      multilineQuestion = line.replace(/;;$/, '').trim();
+    // Multiline trigger: ends with ';;' or ':::' or '::' with no answer on the same line
+    if ((line.endsWith(';;') || line.endsWith('::')) && !/\s(?::::|::)\s+\S/.test(line.replace(/\{\{c\d+::[^}]*\}\}/gi, ''))) {
+      multilineQuestion = line.replace(/(?:;;|::)$/, '').replace(/^[-*•]\s*/, '').trim();
       multilineStart = lineNum;
       multilineBuffer = [];
+      multilineBaseIndent = indent;
       continue;
     }
 
-    // Bidirectional / Reversible card: Concept ::: Definition
-    if (line.includes(':::')) {
-      const parts = line.split(':::');
-      const front = parts[0].replace(/^[-*•]\s*/, '').trim();
-      const back = parts.slice(1).join(':::').trim();
+    // Protect {{c1::...}} cloze blocks while checking for RemNote card delimiters
+    const lineWithoutCloze = line.replace(/\{\{c\d+::[^}]*\}\}/gi, '__CLOZE_PLACEHOLDER__');
+
+    // 1. Bidirectional / Reversible card: Concept ::: Definition or Concept <> Definition
+    if (lineWithoutCloze.includes(':::') || /\s<>\s/.test(lineWithoutCloze)) {
+      const sep = lineWithoutCloze.includes(':::') ? ':::' : '<>';
+      const sepIdx = line.indexOf(sep);
+      const front = line.slice(0, sepIdx).replace(/^[-*•]\s*/, '').trim();
+      const back = line.slice(sepIdx + sep.length).trim();
       if (front && back) {
         cards.push({
           front: cleanHtml(front),
@@ -1051,11 +1152,11 @@ export function parseRemNote(text) {
       continue;
     }
 
-    // Standard card: Concept :: Definition
-    if (line.includes('::')) {
-      const parts = line.split('::');
-      const front = parts[0].replace(/^[-*•]\s*/, '').trim();
-      const back = parts.slice(1).join('::').trim();
+    // 2. Backward card: Answer << Question
+    if (/\s<<\s/.test(lineWithoutCloze)) {
+      const sepIdx = line.indexOf('<<');
+      const back = line.slice(0, sepIdx).replace(/^[-*•]\s*/, '').trim();
+      const front = line.slice(sepIdx + 2).trim();
       if (front && back) {
         cards.push({
           front: cleanHtml(front),
@@ -1067,41 +1168,54 @@ export function parseRemNote(text) {
           sourceLine: lineNum
         });
       } else {
+        warnings.push({ line: lineNum, reason: 'Incomplete backward card (missing front or back)', rawSnippet: line.substring(0, 40) });
+      }
+      continue;
+    }
+
+    // 3. Standard card: Concept :: Definition
+    if (lineWithoutCloze.includes('::')) {
+      const sepIdx = lineWithoutCloze.indexOf('::');
+      const front = line.slice(0, sepIdx).replace(/^[-*•]\s*/, '').trim();
+      const back = line.slice(sepIdx + 2).trim();
+      if (front && back) {
+        const analyzed = analyzeCardTypeAndContent(front, back);
+        cards.push({
+          front: analyzed.front || cleanHtml(front),
+          back: analyzed.back || cleanHtml(back),
+          hint: '',
+          tags: ['remnote'],
+          type: analyzed.type,
+          clozeText: analyzed.clozeText || '',
+          clozeMode: analyzed.clozeMode,
+          sourceLine: lineNum
+        });
+      } else {
         warnings.push({ line: lineNum, reason: 'Incomplete card (missing front or back)', rawSnippet: line.substring(0, 40) });
       }
       continue;
     }
 
-    // RemNote Cloze: text with {{concept}}
-    const cloze = detectCloze(line);
+    // 4. RemNote Cloze: text with {{concept}} or {{concept}}{({hint})}
+    const cleanBullet = line.replace(/^[-*•]\s*/, '').trim();
+    const cloze = detectCloze(cleanBullet);
     if (cloze) {
-      const analyzed = analyzeCardTypeAndContent(line, '');
+      const analyzed = analyzeCardTypeAndContent(cloze, '');
       cards.push({
-        front: cleanHtml(analyzed.front || line.replace(/\{\{([^{}]+?)\}\}/g, '[...]').replace(/^[-*•]\s*/, '')),
-        back: cleanHtml(analyzed.back || line.replace(/^[-*•]\s*/, '')),
+        front: cleanHtml(analyzed.front || cloze),
+        back: cleanHtml(analyzed.back || ''),
         hint: '',
         tags: ['remnote'],
         type: CARD_TYPES.CLOZE,
-        clozeText: analyzed.clozeText || cloze.replace(/^[-*•]\s*/, ''),
-        clozeMode: analyzed.clozeMode || OCCLUSION_MODES.HIDE_ONE_GUESS_ONE,
+        clozeText: analyzed.clozeText || cloze,
+        clozeMode: OCCLUSION_MODES.HIDE_ONE_GUESS_ONE,
         sourceLine: lineNum
       });
       continue;
     }
   }
 
-  // Flush trailing multiline
-  if (multilineQuestion && multilineBuffer.length > 0) {
-    cards.push({
-      front: cleanHtml(multilineQuestion),
-      back: cleanHtml(multilineBuffer.join('\n')),
-      hint: '',
-      tags: ['remnote'],
-      type: CARD_TYPES.BASIC,
-      clozeText: '',
-      sourceLine: multilineStart
-    });
-  }
+  flushMultiline();
 
   return buildResult('RemNote', cards, warnings, lines.length);
 }
@@ -1110,114 +1224,34 @@ export function parseRemNote(text) {
  * 4. Parse Brainscape CSV
  */
 export function parseBrainscape(text) {
-  const rows = parseDelimitedRows(text, ',');
-  const cards = [];
-  const warnings = [];
-  let lineNum = 0;
-
-  let hasHeader = false;
-  if (rows.length > 0) {
-    const r0 = rows[0].map(c => c.toLowerCase().trim());
-    if (r0.includes('question') && r0.includes('answer')) {
-      hasHeader = true;
-    }
-  }
-
-  const startIdx = hasHeader ? 1 : 0;
-
-  for (let i = startIdx; i < rows.length; i++) {
-    lineNum = i + 1;
-    const row = rows[i];
-    if (!row || row.length === 0 || (row.length === 1 && !row[0].trim())) continue;
-
-    const front = (row[0] || '').trim();
-    const back = (row[1] || '').trim();
-    const tags = row.length > 2 ? [row[2].trim()] : ['brainscape'];
-
-    if (!front && !back) continue;
-
-    if (!front) {
-      warnings.push({ line: lineNum, reason: 'Missing question', rawSnippet: back.substring(0, 40) });
-      continue;
-    }
-    if (!back) {
-      warnings.push({ line: lineNum, reason: 'Missing answer', rawSnippet: front.substring(0, 40) });
-      continue;
-    }
-
-    cards.push({
-      front: cleanHtml(front),
-      back: cleanHtml(back),
-      hint: '',
-      tags: tags.filter(Boolean),
-      type: CARD_TYPES.BASIC,
-      clozeText: '',
-      sourceLine: lineNum
-    });
-  }
-
-  return buildResult('Brainscape', cards, warnings, rows.length);
+  return parseDelimited(text, { serviceName: 'Brainscape', defaultTag: 'brainscape' });
 }
 
 /**
  * 5. Parse Cram.com Export (TSV or CSV with optional hint)
  */
 export function parseCram(text) {
-  const rows = parseDelimitedRows(text);
-  const cards = [];
-  const warnings = [];
-  let lineNum = 0;
-
-  for (const row of rows) {
-    lineNum++;
-    if (!row || row.length === 0 || (row.length === 1 && !row[0].trim())) continue;
-
-    const front = (row[0] || '').trim();
-    const back = (row[1] || '').trim();
-    const hint = row.length > 2 ? (row[2] || '').trim() : '';
-
-    if (!front && !back) continue;
-
-    if (!front) {
-      warnings.push({ line: lineNum, reason: 'Missing front side', rawSnippet: back.substring(0, 40) });
-      continue;
-    }
-    if (!back) {
-      warnings.push({ line: lineNum, reason: 'Missing back side', rawSnippet: front.substring(0, 40) });
-      continue;
-    }
-
-    cards.push({
-      front: cleanHtml(front),
-      back: cleanHtml(back),
-      hint: cleanHtml(hint),
-      tags: ['cram'],
-      type: CARD_TYPES.BASIC,
-      clozeText: '',
-      sourceLine: lineNum
-    });
-  }
-
-  return buildResult('Cram.com', cards, warnings, rows.length);
+  return parseDelimited(text, { serviceName: 'Cram.com', defaultTag: 'cram' });
 }
 
 /**
  * 6. Parse Knowt Export (Quizlet text, CSV, or Knowt JSON)
  */
-export function parseKnowt(text) {
-  const trimmed = text.trim();
-  // Check if JSON
+export function parseKnowt(text, options = {}) {
+  const trimmed = (text || '').trim();
   if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
     try {
       const data = JSON.parse(trimmed);
-      const items = Array.isArray(data) ? data : (data.cards || data.terms || data.flashcards || []);
+      const items = Array.isArray(data)
+        ? data
+        : (data.cards || data.terms || data.flashcards || data.set?.terms || data.data?.cards || []);
       const cards = [];
       const warnings = [];
       let idx = 0;
 
       for (const item of items) {
         idx++;
-        const front = (item.term || item.front || item.question || '').trim();
+        const front = (item.term || item.front || item.question || item.prompt || '').trim();
         const back = (item.definition || item.back || item.answer || '').trim();
 
         if (!front && !back) continue;
@@ -1256,25 +1290,21 @@ export function parseKnowt(text) {
           sourceLine: idx
         });
       }
-      return buildResult('Knowt', cards, warnings, items.length);
+      const res = buildResult('Knowt', cards, warnings, items.length);
+      if (data.title || data.name || data.set?.title) {
+        res.deckName = data.title || data.name || data.set?.title;
+      }
+      return res;
     } catch (e) {
       // Fall through to delimited parsing
     }
   }
 
-  // Otherwise Quizlet-style text or CSV
   return parseQuizlet(text, options);
 }
 
 /**
  * 7. Gizmo.ai Share Link & Deck Importer
- * Supports:
- * - Public Gizmo share URLs (e.g. https://app.gizmo.ai/deck/[id] or https://gizmo.ai/deck/[id])
- * - Gizmo HTML pages containing Next.js __NEXT_DATA__
- * - Raw JSON exported or copied from Gizmo
- * - Multiple choice / quiz questions (converts to Q&A)
- * - Fill in the blank / cloze questions
- * - Reversible cards
  */
 export async function fetchGizmoShareLink(url) {
   const cleanUrl = (url || '').trim();
@@ -1293,10 +1323,9 @@ export async function fetchGizmoShareLink(url) {
   let htmlOrJson = null;
   let fetchError = null;
 
-  // Attempt direct fetch
   try {
     const res = await fetch(cleanUrl, {
-      headers: { 'Accept': 'text/html,application/json' }
+      headers: { Accept: 'text/html,application/json' }
     });
     if (res.ok) {
       htmlOrJson = await res.text();
@@ -1305,7 +1334,6 @@ export async function fetchGizmoShareLink(url) {
     fetchError = err;
   }
 
-  // Fallback to CORS proxies if direct fetch was blocked by browser CORS
   if (!htmlOrJson) {
     const proxies = [
       `https://api.allorigins.win/raw?url=${encodeURIComponent(cleanUrl)}`,
@@ -1331,20 +1359,20 @@ export async function fetchGizmoShareLink(url) {
   if (!htmlOrJson) {
     throw new Error(
       `Could not automatically load the deck from Gizmo.ai (${fetchError?.message || 'CORS/Network restriction'}). ` +
-      `You can still import it: Open the Gizmo deck in your browser, press Ctrl+U (View Page Source) or copy the cards, and paste them into the "Paste Text" tab!`
+      `You can still import it: Open the Gizmo deck in your browser, copy the cards (or View Page Source), and paste them into the "Paste Text" tab!`
     );
   }
 
   const result = parseGizmoDeck(htmlOrJson);
   if (!result.success || result.cards.length === 0) {
-    throw new Error('Fetched the page from Gizmo, but could not find any cards in the data. Please ensure the deck is public.');
+    throw new Error('Fetched the page from Gizmo, but could not find any cards in the data. Please ensure the deck is public or paste the card text directly.');
   }
 
   return result;
 }
 
 /**
- * Parse Gizmo deck from HTML, JSON, or text
+ * Parse Gizmo deck from HTML, JSON, or copied text
  */
 export function parseGizmoDeck(textOrObj) {
   let data = textOrObj;
@@ -1352,7 +1380,6 @@ export function parseGizmoDeck(textOrObj) {
   if (typeof data === 'string') {
     const trimmed = data.trim();
 
-    // If string is just a Gizmo URL
     if ((trimmed.startsWith('http://') || trimmed.startsWith('https://')) && trimmed.includes('gizmo.ai')) {
       return {
         success: false,
@@ -1366,7 +1393,6 @@ export function parseGizmoDeck(textOrObj) {
       };
     }
 
-    // Check for Next.js __NEXT_DATA__
     const nextDataMatch = trimmed.match(/<script\s+id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/i);
     if (nextDataMatch) {
       try {
@@ -1377,7 +1403,6 @@ export function parseGizmoDeck(textOrObj) {
         data = JSON.parse(trimmed);
       } catch (e) {}
     } else {
-      // Check for other script tags with JSON
       const scriptMatches = [...trimmed.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi)];
       for (const m of scriptMatches) {
         const body = m[1].trim();
@@ -1392,7 +1417,6 @@ export function parseGizmoDeck(textOrObj) {
     }
   }
 
-  // If data is now an object / parsed JSON
   if (data && typeof data === 'object') {
     const extracted = extractGizmoDeckFromObject(data);
     if (extracted && extracted.cards.length > 0) {
@@ -1402,7 +1426,6 @@ export function parseGizmoDeck(textOrObj) {
     }
   }
 
-  // Fallback: If data is HTML text, attempt DOM scraping
   if (typeof textOrObj === 'string' && (textOrObj.includes('<div') || textOrObj.includes('<body') || textOrObj.includes('<!DOCTYPE'))) {
     const domExtracted = extractGizmoFromHtmlString(textOrObj);
     if (domExtracted && domExtracted.cards.length > 0) {
@@ -1412,7 +1435,6 @@ export function parseGizmoDeck(textOrObj) {
     }
   }
 
-  // Final fallback: Delimited or Quizlet parser
   if (typeof textOrObj === 'string') {
     const fallback = parseDelimited(textOrObj);
     if (fallback.cards.length > 0) {
@@ -1431,9 +1453,6 @@ export function parseGizmoDeck(textOrObj) {
   };
 }
 
-/**
- * Deep search object to find array of flashcard-like objects
- */
 function findCardLikeArrayInObject(obj, depth = 0) {
   if (!obj || typeof obj !== 'object' || depth > 8) return null;
 
@@ -1460,13 +1479,9 @@ function findCardLikeArrayInObject(obj, depth = 0) {
   return null;
 }
 
-/**
- * Extract cards and title from Gizmo JSON object
- */
 function extractGizmoDeckFromObject(rootObj) {
   if (!rootObj || typeof rootObj !== 'object') return null;
 
-  // 1. Deck Title
   let deckTitle = 'Gizmo Deck';
   if (rootObj.deck?.title) deckTitle = rootObj.deck.title;
   else if (rootObj.deck?.name) deckTitle = rootObj.deck.name;
@@ -1477,7 +1492,6 @@ function extractGizmoDeckFromObject(rootObj) {
   else if (rootObj.title) deckTitle = rootObj.title;
   else if (rootObj.name) deckTitle = rootObj.name;
 
-  // 2. Cards array
   let rawCards = null;
   if (Array.isArray(rootObj.props?.pageProps?.deck?.cards)) rawCards = rootObj.props.pageProps.deck.cards;
   else if (Array.isArray(rootObj.props?.pageProps?.deckData?.cards)) rawCards = rootObj.props.pageProps.deckData.cards;
@@ -1504,10 +1518,9 @@ function extractGizmoDeckFromObject(rootObj) {
     const item = rawCards[i];
     if (!item || typeof item !== 'object') continue;
 
-    let front = (item.front || item.term || item.question || item.prompt || item.text || item.title || item.cue || '').trim();
+    const front = (item.front || item.term || item.question || item.prompt || item.text || item.title || item.cue || '').trim();
     let back = (item.back || item.definition || item.answer || item.response || item.completion || '').trim();
 
-    // Multiple-choice questions in Gizmo
     if (!back && Array.isArray(item.options)) {
       const correctOpt = item.options.find(o => o && (o.isCorrect || o.correct || o.is_correct));
       if (correctOpt) {
@@ -1567,16 +1580,13 @@ function extractGizmoDeckFromObject(rootObj) {
   return { cards, warnings, deckTitle, totalRows: rawCards.length };
 }
 
-/**
- * Fallback DOM scraper for Gizmo HTML
- */
 function extractGizmoFromHtmlString(html) {
   try {
     if (typeof DOMParser === 'undefined') return null;
     const parser = new DOMParser();
     const doc = parser.parseFromString(html, 'text/html');
 
-    let deckTitle = doc.querySelector('title')?.textContent?.replace(/\s*\|\s*Gizmo.*$/i, '').trim() || 'Gizmo Deck';
+    const deckTitle = doc.querySelector('title')?.textContent?.replace(/\s*\|\s*Gizmo.*$/i, '').trim() || 'Gizmo Deck';
     const cards = [];
     const warnings = [];
 
@@ -1614,11 +1624,14 @@ function extractGizmoFromHtmlString(html) {
 }
 
 /**
- * 8. Universal Delimited Parser (CSV, TSV, Semicolon, Custom)
+ * 8. Universal Delimited / Spreadsheet CSV & TSV Parser (Excel, Google Sheets, Brainscape, Cram)
+ * Supports 2 or 3+ columns (Column 1 = Front/Question, Column 2 = Back/Answer, Column 3 = Hint or Tags)
  */
 export function parseDelimited(text, options = null) {
   const customFieldSep = typeof options === 'string' ? options : (options?.fieldSeparator && options.fieldSeparator !== 'auto' ? options.fieldSeparator : null);
   const cardSep = options && typeof options === 'object' && options.cardSeparator && options.cardSeparator !== 'auto' ? options.cardSeparator : null;
+  const serviceName = (options && typeof options === 'object' && options.serviceName) ? options.serviceName : 'Spreadsheet CSV / TSV';
+  const defaultTag = (options && typeof options === 'object' && options.defaultTag) ? options.defaultTag : 'imported';
 
   const detected = detectQuizletSeparators(text, cardSep, customFieldSep);
   if (detected.cardSeparator === ';') {
@@ -1630,15 +1643,18 @@ export function parseDelimited(text, options = null) {
   const warnings = [];
   let lineNum = 0;
 
-  // Header detection (check for "Front", "Question", "Term")
   let startIdx = 0;
+  let col3IsTags = false;
   if (rows.length > 0) {
     const r0 = rows[0].map(c => c.toLowerCase().trim());
     if (
-      (r0.includes('front') || r0.includes('question') || r0.includes('term')) &&
+      (r0.includes('front') || r0.includes('question') || r0.includes('term') || r0.includes('prompt')) &&
       (r0.includes('back') || r0.includes('answer') || r0.includes('definition'))
     ) {
       startIdx = 1;
+      if (r0[2] && (r0[2].includes('tag') || r0[2].includes('category'))) {
+        col3IsTags = true;
+      }
     }
   }
 
@@ -1648,12 +1664,13 @@ export function parseDelimited(text, options = null) {
     if (!row || row.length === 0 || (row.length === 1 && !row[0].trim())) continue;
 
     const front = (row[0] || '').trim();
-    const back = (row.slice(1).join(' ') || '').trim();
+    const back = (row[1] || '').trim();
+    const col3 = row.length > 2 ? (row[2] || '').trim() : '';
 
     if (!front && !back) continue;
 
     if (!front) {
-      warnings.push({ line: lineNum, reason: 'Column 1 is empty', rawSnippet: back.substring(0, 40) });
+      warnings.push({ line: lineNum, reason: 'Column 1 (Question) is empty', rawSnippet: back.substring(0, 40) });
       continue;
     }
     if (!back) {
@@ -1662,8 +1679,8 @@ export function parseDelimited(text, options = null) {
         cards.push({
           front: analyzed.front,
           back: analyzed.back || '',
-          hint: '',
-          tags: ['imported'],
+          hint: col3IsTags ? '' : col3,
+          tags: col3IsTags && col3 ? col3.split(/[,;\s]+/).filter(Boolean) : [defaultTag],
           type: CARD_TYPES.CLOZE,
           clozeText: analyzed.clozeText,
           clozeMode: analyzed.clozeMode,
@@ -1676,12 +1693,16 @@ export function parseDelimited(text, options = null) {
     }
 
     const analyzed = analyzeCardTypeAndContent(front, back);
+    const hint = col3IsTags ? '' : cleanHtml(col3);
+    const tags = col3IsTags && col3
+      ? col3.split(/[,;\s]+/).map(t => t.trim()).filter(Boolean)
+      : [defaultTag];
 
     cards.push({
       front: analyzed.front,
       back: analyzed.back,
-      hint: '',
-      tags: ['imported'],
+      hint,
+      tags,
       type: analyzed.type,
       clozeText: analyzed.clozeText,
       clozeMode: analyzed.clozeMode,
@@ -1689,13 +1710,13 @@ export function parseDelimited(text, options = null) {
     });
   }
 
-  const res = buildResult('Delimited File', cards, warnings, rows.length);
+  const res = buildResult(serviceName, cards, warnings, rows.length);
   res.detectedSeparators = detected;
   return res;
 }
 
 /**
- * 8. StudyCards Native JSON Backup
+ * 9. StudyCards Native JSON Backup
  */
 export function parseStudyCardsJson(jsonString) {
   try {
@@ -1757,21 +1778,11 @@ function buildResult(serviceName, cards, warnings, totalRows) {
   const typeCounts = {
     basic: 0,
     cloze: 0,
-    reversible: 0,
-    clozeGuessOne: 0,
-    clozeGuessAll: 0,
-    clozeContext: 0
+    reversible: 0
   };
   for (const c of cards) {
     if (c.type === CARD_TYPES.CLOZE) {
       typeCounts.cloze++;
-      if (c.clozeMode === OCCLUSION_MODES.HIDE_ALL_GUESS_ALL) {
-        typeCounts.clozeGuessAll++;
-      } else if (c.clozeMode === OCCLUSION_MODES.HIDE_ONE_GUESS_ONE) {
-        typeCounts.clozeContext++;
-      } else {
-        typeCounts.clozeGuessOne++;
-      }
     } else if (c.type === CARD_TYPES.REVERSIBLE) {
       typeCounts.reversible++;
     } else {

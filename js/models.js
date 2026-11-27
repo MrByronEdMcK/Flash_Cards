@@ -4,8 +4,9 @@
 
 import { DEFAULT_SRS_DATA, getDateString, isCardDue } from './srs.js';
 import { getGeneralKnowledgeData } from './generalKnowledgeData.js';
+import { escapeHtml, cleanCardText } from './utils.js';
 
-export { getGeneralKnowledgeData };
+export { getGeneralKnowledgeData, escapeHtml, cleanCardText };
 
 export const CARD_TYPES = {
   BASIC: 'basic',
@@ -36,7 +37,7 @@ export function generateId(prefix = 'id') {
 
 export function createCard(data = {}) {
   const now = new Date().toISOString();
-  const rawImages = Array.isArray(data.images) ? data.images : (data.imageUrl ? [{
+  const rawImages = Array.isArray(data.images) ? data.images : (data.imageUrl && data.type !== CARD_TYPES.IMAGE_OCCLUSION ? [{
     id: generateId('img'),
     url: data.imageUrl,
     side: data.imageSide || 'back',
@@ -53,6 +54,7 @@ export function createCard(data = {}) {
     clozeText: data.clozeText || '',
     clozeMode: OCCLUSION_MODES.HIDE_ONE_GUESS_ONE,
     clozeSrs: data.clozeSrs ? { ...data.clozeSrs } : {},
+    reversibleSrs: data.reversibleSrs ? { ...data.reversibleSrs } : {},
     imageUrl: data.imageUrl || (rawImages[0]?.url || ''),
     images: rawImages,
     imageSide: data.imageSide || (rawImages[0]?.side || 'back'),
@@ -72,18 +74,21 @@ export function createCard(data = {}) {
 }
 
 /**
- * Sanitizes a card by extracting raw <img> tags out of front/back text fields
+ * Sanitizes a card by extracting raw <img> tags out of front/back/clozeText fields
  * into clean attachment objects in card.images, leaving only actual text.
- * Converts basic cards with images to 'image' type cards.
+ * Preserves the card's chosen type (Basic, Reversible, Cloze, Image, or Image Occlusion).
  */
 export function sanitizeCardImages(card) {
   if (!card) return card;
+  if (card.type === CARD_TYPES.IMAGE_OCCLUSION) {
+    return card;
+  }
+
   const images = Array.isArray(card.images) ? [...card.images] : [];
 
   const extractImagesFromHtml = (htmlStr, defaultSide) => {
     if (!htmlStr || typeof htmlStr !== 'string') return { cleanText: '', extracted: [] };
     const extracted = [];
-    // Match <img ... src="..." ...> or self-closing <img ... />
     const cleanText = htmlStr.replace(/<img\b[^>]*src=["']([^"']+)["'][^>]*>/gi, (match, src) => {
       const altMatch = match.match(/alt=["']([^"']+)["']/i);
       const name = altMatch ? altMatch[1] : `Image Attachment ${images.length + extracted.length + 1}`;
@@ -91,7 +96,7 @@ export function sanitizeCardImages(card) {
         id: generateId('img'),
         url: src,
         side: defaultSide,
-        name: name
+        name
       });
       return '';
     }).replace(/<p>\s*<\/p>/gi, '').replace(/(?:<br\s*\/?>\s*)+$/gi, '').trim();
@@ -108,7 +113,6 @@ export function sanitizeCardImages(card) {
     card.back = backRes.cleanText;
   }
 
-  // Also extract from clozeText if present
   if (card.clozeText) {
     const clozeRes = extractImagesFromHtml(card.clozeText, 'front');
     if (clozeRes.extracted.length > 0) {
@@ -117,7 +121,6 @@ export function sanitizeCardImages(card) {
     }
   }
 
-  // If card has imageUrl but empty images array, populate it
   if (card.imageUrl && images.length === 0) {
     images.push({
       id: generateId('img'),
@@ -131,35 +134,18 @@ export function sanitizeCardImages(card) {
     card.images = images;
     card.imageUrl = images[0].url;
     card.imageSide = images[0].side || 'back';
-    // If it was a basic card with an image, convert to 'image' card type
-    if (card.type === CARD_TYPES.BASIC) {
-      card.type = CARD_TYPES.IMAGE;
-    }
   } else {
     card.images = [];
+    card.imageUrl = '';
   }
 
   return card;
 }
 
 /**
- * Remove HTML tags, image tags, and entity spaces to return clean human-readable card text.
- * @param {string} str
- * @returns {string}
- */
-export function cleanCardText(str) {
-  if (!str || typeof str !== 'string') return '';
-  return str
-    .replace(/<img\b[^>]*>/gi, '')
-    .replace(/<[^>]+>/g, '')
-    .replace(/&nbsp;/g, ' ')
-    .trim();
-}
-
-/**
  * Extract unique sorted cloze deletion numbers from text.
  * e.g. "The {{c1::ATP}} and {{c1::glucose}} with {{c2::oxygen}}" -> [1, 2]
- * @param {string} clozeText 
+ * @param {string} clozeText
  * @returns {Array<number>}
  */
 export function getClozeNumbers(clozeText) {
@@ -170,13 +156,11 @@ export function getClozeNumbers(clozeText) {
 }
 
 /**
- * Render cloze text with masking or reveal depending on mode and target cloze number.
+ * Render cloze text with masking or reveal depending on target cloze number.
  * Supports hints: {{c1::answer::hint}}
- * Supports modes: 'hide_all_guess_one', 'hide_all_guess_all', 'hide_one_guess_one'
- * @param {string} rawText 
- * @param {boolean} isRevealed 
- * @param {number} targetNum 
- * @param {string} mode 
+ * @param {string} rawText
+ * @param {boolean} isRevealed
+ * @param {number} targetNum
  * @returns {string} HTML string
  */
 export function renderClozeText(rawText, isRevealed = false, targetNum = 1) {
@@ -197,22 +181,17 @@ export function renderClozeText(rawText, isRevealed = false, targetNum = 1) {
       return `<span class="cloze-masked target-cloze">[ ${hint ? escapeHtml(hint) : '...'} ]</span>`;
     }
 
-    // Non-target: plain text for surrounding context - all other clozes are shown!
+    // Non-target: plain text for surrounding context
     return escapeHtml(answer);
   });
 }
 
-export function escapeHtml(str) {
-  if (!str) return '';
-  return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-}
-
 /**
  * Returns reviewable card items for a given card.
- * In Anki fashion:
  * 1. An Image Occlusion card generates 1 review card per occlusion box in guess-one modes.
- * 2. A Cloze card generates 1 review card per unique cloze number (c1, c2, ...) in guess-one modes.
- * @param {Object} card 
+ * 2. A Cloze card generates 1 review card per unique cloze number (c1, c2, ...).
+ * 3. A Reversible card generates 2 review cards (forward and reverse).
+ * @param {Object} card
  * @returns {Array<Object>}
  */
 export function getReviewItemsForCard(card) {
@@ -293,7 +272,7 @@ export function getReviewItemsForCard(card) {
     ];
   }
 
-  // 4. Other cards (Basic, Single Cloze, Single Image, etc.)
+  // 4. Other cards (Basic, Single Image, etc.)
   return [{
     ...card,
     reviewItemId: card.id,
@@ -305,7 +284,7 @@ export function getReviewItemsForCard(card) {
 
 /**
  * Get total number of reviewable cards represented by a card record.
- * @param {Object} card 
+ * @param {Object} card
  * @returns {number}
  */
 export function getCardCount(card) {
@@ -335,7 +314,7 @@ export function getCardCount(card) {
 
 /**
  * Get total number of due cards represented by a card record.
- * @param {Object} card 
+ * @param {Object} card
  * @param {string} [targetDate]
  * @returns {number}
  */
@@ -384,8 +363,8 @@ export function getDueCountForCard(card, targetDate = getDateString()) {
 export function createGroup(data = {}) {
   return {
     id: data.id || generateId('group'),
-    parentId: data.parentId || null, // null = root level
-    name: data.name || 'New Group',
+    parentId: data.parentId || null,
+    name: data.name || 'New Deck',
     type: data.type || GROUP_TYPES.CUSTOM,
     color: data.color || '#c05638',
     icon: data.icon || 'folder',
@@ -403,7 +382,7 @@ export function createDefaultSettings() {
     cardsReviewedToday: 0,
     theme: 'light',
     accent: 'orange',
-    focusedGroupIds: ['grp_gk']
+    focusedGroupIds: [] // Empty = All Decks included by default
   };
 }
 

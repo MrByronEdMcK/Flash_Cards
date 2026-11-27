@@ -1,24 +1,20 @@
 /**
  * Dashboard View
- * Directs secondary students to their Daily review, shows streaks with live reset countdown,
- * your classes & subjects, stat cards, and 30-day forecast stacked bar chart (pixel-perfect CSS Grid).
- * 
- * Note: Users NEED to put decks in focus to get a daily set. If no deck is in focus,
- * the area regarding cards due for review prompts the user to put decks in focus.
+ * Directs students to their Daily review (defaulting to All Decks when no specific focus filter is active),
+ * shows streaks with live reset countdown, classes & subjects, stat cards, and 30-day forecast chart.
  */
 
 import { storage } from '../storage.js';
 import { isCardDue, getDailyReviewQueue, getDateString } from '../srs.js';
-import { CARD_TYPES, getCardCount, getDueCountForCard, getReviewItemsForCard } from '../models.js';
+import { CARD_TYPES, getCardCount, getReviewItemsForCard } from '../models.js';
+import { escapeHtml, getSubgroupIdsSync, getGroupIcon, getGroupLevelLabel } from '../utils.js';
 
 export async function renderDashboard(container, navigateTo) {
-  // Clear any existing timer interval
   if (window.__streakTimerInterval) {
     clearInterval(window.__streakTimerInterval);
     window.__streakTimerInterval = null;
   }
 
-  // Clean up any existing focus modal attached to document.body
   const existingModal = document.getElementById('focus-hierarchy-modal');
   if (existingModal) {
     existingModal.remove();
@@ -29,46 +25,30 @@ export async function renderDashboard(container, navigateTo) {
   const settings = await storage.getSettings();
   const reviewLogs = await storage.getReviewLogs();
 
-  const focusedGroupIds = Array.isArray(settings.focusedGroupIds) ? settings.focusedGroupIds : [];
-  const isFocusActive = focusedGroupIds.length > 0;
-
-  // Build group lookup map
   const groupMap = new Map(groups.map(g => [g.id, g]));
 
-  // Helper: synchronous sub-group collector for quick resolution
-  function getSubgroupIdsSync(groupId) {
-    const res = new Set();
-    const findChildren = (pid) => {
-      for (const g of groups) {
-        if (g.parentId === pid && !res.has(g.id)) {
-          res.add(g.id);
-          findChildren(g.id);
-        }
-      }
-    };
-    findChildren(groupId);
-    return res;
-  }
+  // Only keep focused group IDs that actually exist in storage
+  const rawFocusedIds = Array.isArray(settings.focusedGroupIds) ? settings.focusedGroupIds : [];
+  const focusedGroupIds = rawFocusedIds.filter(id => groupMap.has(id));
+  const isFocusActive = focusedGroupIds.length > 0;
 
-  // Determine allowed group IDs when focus is active
+  // Determine allowed group IDs when a specific focus filter is active
   let allowedGroupIds = null;
   if (isFocusActive) {
     allowedGroupIds = new Set();
     for (const gid of focusedGroupIds) {
       allowedGroupIds.add(gid);
-      const subs = getSubgroupIdsSync(gid);
+      const subs = getSubgroupIdsSync(gid, groups);
       subs.forEach(id => allowedGroupIds.add(id));
     }
   }
 
-  // Filter cards by active focus.
-  // Rule: Users NEED to put decks in focus to get a daily set.
-  // If no deck is in focus, active cards for daily review is empty.
+  // Default to All Decks when no specific focus filter is selected
   const activeCards = isFocusActive
     ? cards.filter(c => c.groupId && allowedGroupIds.has(c.groupId))
-    : [];
+    : cards;
 
-  // Expand into individual reviewable items (multi-box occlusion & multi-number cloze)
+  // Expand into individual reviewable items (multi-box occlusion, multi-number cloze, reversible)
   const activeReviewItems = activeCards.flatMap(c => getReviewItemsForCard(c));
   const activeCardIds = new Set(activeCards.map(c => c.id));
 
@@ -78,17 +58,13 @@ export async function renderDashboard(container, navigateTo) {
   const now = new Date();
   const todayStr = getDateString(now);
 
-  // Logs for cards in focus (or general logs if no focus active)
   const focusedLogs = isFocusActive
     ? (reviewLogs || []).filter(log => activeCardIds.has(log.cardId))
     : (reviewLogs || []);
 
-  // Compute daily review queue via SRS engine (caps new cards at daily limit, e.g. 20/day)
-  const dailyQueue = isFocusActive
-    ? getDailyReviewQueue(activeReviewItems, settings, focusedLogs, todayStr)
-    : { totalDailyCount: 0, todayNewCount: 0, todayReviewCount: 0, todayNewDone: 0 };
+  const dailyQueue = getDailyReviewQueue(activeReviewItems, settings, focusedLogs, todayStr);
 
-  // Compute counts for Hero & Badges based on active focus
+  // Compute counts for Hero & Badges
   const totalCards = activeCards.reduce((sum, c) => sum + getCardCount(c), 0);
   const totalDueCards = dailyQueue.totalDailyCount;
   const masteredOrLearningCount = activeCards.reduce((sum, c) => {
@@ -118,7 +94,6 @@ export async function renderDashboard(container, navigateTo) {
     if (hasItemIds) {
       cardsReviewedToday = new Set(todayLogs.map(l => l.reviewItemId || l.cardId)).size;
     } else {
-      // Legacy logs: each graduation log (oldInterval=0 -> newInterval>0) represents 1 graduated item
       const gradCount = todayLogs.filter(l => (l.oldInterval || 0) === 0 && (l.newInterval || 0) > 0).length;
       const reviewCards = new Set(todayLogs.filter(l => (l.oldInterval || 0) > 0).map(l => l.cardId)).size;
       cardsReviewedToday = Math.max(gradCount + reviewCards, new Set(todayLogs.map(l => l.cardId)).size);
@@ -131,91 +106,62 @@ export async function renderDashboard(container, navigateTo) {
     .filter(g => !g.parentId)
     .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
 
-  // Unlearned items in focus: no SRS, state === 'new', or interval === 0
-  const unlearnedItems = activeReviewItems.filter(item => 
+  const unlearnedItems = activeReviewItems.filter(item =>
     !item.srs || item.srs.state === 'new' || item.srs.interval === 0
   );
 
-  // New & Review cards completed today so far
   const todayNewDone = dailyQueue.todayNewDone;
   const todayReviewDone = focusedLogs.filter(log => log.date === todayStr && (log.oldInterval || 0) > 0).length;
-
-  // Remaining new cards to introduce today (capped by daily limit and unlearned pool)
   const todayNewRemaining = dailyQueue.todayNewCount;
-
-  // Remaining due review items for today (excluding unlearned cards)
   const todayReviewRemaining = dailyQueue.todayReviewCount;
 
   // -------------------------------------------------------------
   // Forward Simulation Engine (Assuming "Good" responses)
   // -------------------------------------------------------------
-  // Queue of remaining unlearned items for future days
-  let unlearnedQueue = isFocusActive ? unlearnedItems.slice(todayNewRemaining) : [];
-
-  // Active simulated review pool for forward projection
-  // Each entry has: { interval: number, easeFactor: number, dueOffset: number }
+  let unlearnedQueue = unlearnedItems.slice(todayNewRemaining);
   const simulatedReviewPool = [];
 
-  if (isFocusActive) {
-    // 1. Remaining new cards to introduce today (pending review):
-    // When reviewed with "Good", their interval becomes 1 day, due tomorrow (offset 1).
-    // Note: Cards already completed today (todayNewDone) have already graduated with dueDate > todayStr
-    // in the database and are accurately captured in (3) futureDueItems below!
-    for (let i = 0; i < todayNewRemaining; i++) {
-      simulatedReviewPool.push({
-        interval: 1,
-        easeFactor: 2.5,
-        dueOffset: 1
-      });
-    }
-
-    // 2. Existing review cards due today (completed today + remaining today):
-    // When reviewed today with "Good", their interval advances:
-    // If old interval <= 1 -> 3. Else max(old + 1, round(old * ease)).
-    const dueTodayItems = activeReviewItems.filter(item => 
-      item.srs && item.srs.state !== 'new' && item.srs.interval > 0 && isCardDue(item, todayStr)
-    );
-    for (const item of dueTodayItems) {
-      const oldInterval = item.srs.interval || 1;
-      const ease = item.srs.easeFactor || 2.5;
-      const nextInterval = oldInterval <= 1 ? 3 : Math.max(oldInterval + 1, Math.round(oldInterval * ease));
-      simulatedReviewPool.push({
-        interval: nextInterval,
-        easeFactor: ease,
-        dueOffset: nextInterval
-      });
-    }
-
-    // 3. Existing review cards that have a real future dueDate (> today):
-    const futureDueItems = activeReviewItems.filter(item => 
-      item.srs && item.srs.state !== 'new' && item.srs.interval > 0 && item.srs.dueDate && item.srs.dueDate > todayStr
-    );
-    for (const item of futureDueItems) {
-      const targetDate = new Date(item.srs.dueDate + 'T00:00:00');
-      const todayDate = new Date(todayStr + 'T00:00:00');
-      const diffDays = Math.max(1, Math.round((targetDate - todayDate) / (1000 * 60 * 60 * 24)));
-      simulatedReviewPool.push({
-        interval: item.srs.interval || 1,
-        easeFactor: item.srs.easeFactor || 2.5,
-        dueOffset: diffDays
-      });
-    }
+  for (let i = 0; i < todayNewRemaining; i++) {
+    simulatedReviewPool.push({
+      interval: 1,
+      easeFactor: 2.5,
+      dueOffset: 1
+    });
   }
 
-  // Pre-calculate future days (1 to 25) step by step
+  const dueTodayItems = activeReviewItems.filter(item =>
+    item.srs && item.srs.state !== 'new' && item.srs.interval > 0 && isCardDue(item, todayStr)
+  );
+  for (const item of dueTodayItems) {
+    const oldInterval = item.srs.interval || 1;
+    const ease = item.srs.easeFactor || 2.5;
+    const nextInterval = oldInterval <= 1 ? 3 : Math.max(oldInterval + 1, Math.round(oldInterval * ease));
+    simulatedReviewPool.push({
+      interval: nextInterval,
+      easeFactor: ease,
+      dueOffset: nextInterval
+    });
+  }
+
+  const futureDueItems = activeReviewItems.filter(item =>
+    item.srs && item.srs.state !== 'new' && item.srs.interval > 0 && item.srs.dueDate && item.srs.dueDate > todayStr
+  );
+  for (const item of futureDueItems) {
+    const targetDate = new Date(item.srs.dueDate + 'T00:00:00');
+    const todayDate = new Date(todayStr + 'T00:00:00');
+    const diffDays = Math.max(1, Math.round((targetDate - todayDate) / (1000 * 60 * 60 * 24)));
+    simulatedReviewPool.push({
+      interval: item.srs.interval || 1,
+      easeFactor: item.srs.easeFactor || 2.5,
+      dueOffset: diffDays
+    });
+  }
+
   const futureDaysSimulation = {};
   for (let offset = 1; offset <= 25; offset++) {
-    if (!isFocusActive) {
-      futureDaysSimulation[offset] = { newCount: 0, reviewCount: 0 };
-      continue;
-    }
-
-    // A. Introduce new cards consistently up to targetDailyGoal
     const newIntroduced = Math.min(targetDailyGoal, unlearnedQueue.length);
     unlearnedQueue = unlearnedQueue.slice(newIntroduced);
 
-    // Each new card introduced on day 'offset' gets simulated as "Good":
-    // Interval = 1 day, next due on offset + 1!
     for (let i = 0; i < newIntroduced; i++) {
       simulatedReviewPool.push({
         interval: 1,
@@ -224,11 +170,9 @@ export async function renderDashboard(container, navigateTo) {
       });
     }
 
-    // B. Find all reviews scheduled for day 'offset'
     const dueReviews = simulatedReviewPool.filter(r => r.dueOffset === offset);
     const reviewCount = dueReviews.length;
 
-    // Simulate "Good" response for each review due today:
     for (const r of dueReviews) {
       const nextInterval = r.interval <= 1 ? 3 : Math.max(r.interval + 1, Math.round(r.interval * r.easeFactor));
       r.interval = nextInterval;
@@ -237,7 +181,7 @@ export async function renderDashboard(container, navigateTo) {
 
     futureDaysSimulation[offset] = {
       newCount: newIntroduced,
-      reviewCount: reviewCount
+      reviewCount
     };
   }
 
@@ -245,13 +189,12 @@ export async function renderDashboard(container, navigateTo) {
   for (let offset = -5; offset <= 25; offset++) {
     const dateObj = new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset);
     const dateStr = getDateString(dateObj);
-    
+
     let newCount = 0;
     let reviewCount = 0;
     let statusLabel = '';
 
     if (offset < 0) {
-      // Past days: based on actual review logs
       const dayLogs = focusedLogs.filter(l => l.date === dateStr);
       const dayNewCardIds = new Set(dayLogs.filter(l => (l.oldInterval || 0) === 0).map(l => l.cardId));
       const dayReviewCardIds = new Set(dayLogs.filter(l => (l.oldInterval || 0) > 0).map(l => l.cardId));
@@ -259,24 +202,20 @@ export async function renderDashboard(container, navigateTo) {
         dayReviewCardIds.delete(cid);
       }
 
-      newCount = 0;
       for (const cid of dayNewCardIds) {
         const card = activeCards.find(c => c.id === cid);
         newCount += card ? getCardCount(card) : 1;
       }
-      reviewCount = 0;
       for (const cid of dayReviewCardIds) {
         const card = activeCards.find(c => c.id === cid);
         reviewCount += card ? getCardCount(card) : 1;
       }
       statusLabel = `${Math.abs(offset)} days ago`;
     } else if (offset === 0) {
-      // Today: completed + pending remaining in focus
       newCount = todayNewDone + todayNewRemaining;
       reviewCount = todayReviewDone + todayReviewRemaining;
       statusLabel = 'Today';
     } else {
-      // Future days: forward simulation
       const sim = futureDaysSimulation[offset] || { newCount: 0, reviewCount: 0 };
       newCount = sim.newCount;
       reviewCount = sim.reviewCount;
@@ -304,12 +243,10 @@ export async function renderDashboard(container, navigateTo) {
     });
   }
 
-  // Summary Metrics
   const past5Completed = daysData.filter(d => d.isPast).reduce((s, d) => s + d.totalCount, 0);
   const future25Projected = daysData.filter(d => d.isFuture).reduce((s, d) => s + d.totalCount, 0);
   const dailyAverage = Math.round((future25Projected / 25) * 10) / 10;
-  
-  // Dynamic vertical scaling: tallest day bar scales to fill available height
+
   const maxDayCount = Math.max(...daysData.map(d => d.totalCount), 0);
   const dynamicScaleMax = maxDayCount > 0 ? maxDayCount : 1;
   const availableBarHeightPx = 160;
@@ -317,11 +254,9 @@ export async function renderDashboard(container, navigateTo) {
   // -------------------------------------------------------------
   // Focus Summary Display
   // -------------------------------------------------------------
-  let focusSummaryHtml = '';
-  if (!isFocusActive) {
-    focusSummaryHtml = `<span class="focus-subtitle focus-prompt-highlight">⚠️ No decks in focus. Set decks or headers in focus to generate your daily review set.</span>`;
-  } else {
-    focusSummaryHtml = `
+  const focusSummaryHtml = !isFocusActive
+    ? `<span class="focus-subtitle">📚 Studying <strong>All Classes &amp; Decks</strong> (${totalCards} total review cards). Filter by specific classes or decks anytime.</span>`
+    : `
       <div class="focus-tags">
         ${focusedGroupIds.map(gid => {
           const g = groupMap.get(gid);
@@ -333,83 +268,60 @@ export async function renderDashboard(container, navigateTo) {
           return `
             <span class="focus-tag" title="Focused: ${escapeHtml(label)}">
               🎯 ${escapeHtml(label)}
-              <span class="focus-tag-remove" data-remove-id="${gid}" title="Remove focus">&times;</span>
+              <span class="focus-tag-remove" data-remove-id="${gid}" title="Remove from focus">&times;</span>
             </span>
           `;
         }).join('')}
       </div>
     `;
-  }
+
+  const focusBadgeLabel = isFocusActive
+    ? `Daily Spaced Repetition • 🎯 Focused (${focusedGroupIds.length} ${focusedGroupIds.length === 1 ? 'deck' : 'decks'})`
+    : 'Daily Spaced Repetition • All Decks';
 
   // -------------------------------------------------------------
   // Render Dashboard HTML
-  // Swapped Order: Hero -> Focus Filter -> Classes & Subjects -> Stats Grid -> 30-Day Graph
   // -------------------------------------------------------------
   container.innerHTML = `
     <div class="dashboard-page animate-fade-in">
-      <!-- 1. Top Hero Banner: Daily Review Call to Action / Focus Prompt -->
+      <!-- 1. Top Hero Banner: Daily Review Call to Action -->
       <section class="hero-banner">
         <div class="hero-content">
-          ${!isFocusActive ? `
-            <!-- Prompt User to Put Decks in Focus (No Deck in Focus) -->
-            <div class="hero-badge hero-badge-prompt">
-              <span class="pulse-dot pulse-warning"></span>
-              Focus Required to Study
-            </div>
-            <h1 class="hero-title">
-              Put decks in focus to get your daily review set
-            </h1>
-            <p class="hero-subtitle">
-              You need to put decks in focus to generate a daily review set. Select which Classes, Units, or Lessons to focus on today. Only cards in focused decks are scheduled for review.
-            </p>
-            <div class="hero-actions">
-              <button class="btn btn-primary btn-lg" id="btn-hero-select-focus">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="22" y1="12" x2="18" y2="12"></line><line x1="6" y1="12" x2="2" y2="12"></line><line x1="12" y1="6" x2="12" y2="2"></line><line x1="12" y1="22" x2="12" y2="18"></line></svg>
-                + Add Focus (Decks / Headers)
+          <div class="hero-badge">
+            <span class="pulse-dot"></span>
+            ${focusBadgeLabel}
+          </div>
+          <h1 class="hero-title">
+            ${totalDueCards > 0
+              ? `You have <span class="highlight-count">${totalDueCards}</span> cards ready for review today!`
+              : `All caught up for today! 🎉`}
+          </h1>
+          <p class="hero-subtitle">
+            ${totalDueCards > 0
+              ? 'Reviewing every day locks concepts into your long-term memory using spaced repetition.'
+              : 'Great work on your scheduled reviews! You can continue with Endless Practice or explore your decks below.'}
+          </p>
+          <div class="hero-actions">
+            ${totalDueCards > 0 ? `
+              <button class="btn btn-primary btn-lg" id="btn-start-daily">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
+                Start Daily Review (${totalDueCards} due)
               </button>
-              <button class="btn btn-secondary btn-lg" id="btn-new-card-quick">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
-                Create New Card
+              <button class="btn btn-outline btn-lg" id="btn-start-endless-all">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18.178 8c5.096 0 5.096 8 0 8-5.095 0-7.133-8-12.739-8-4.585 0-4.585 8 0 8 5.606 0 7.644-8 12.739-8z"></path></svg>
+                Endless Practice
               </button>
-            </div>
-          ` : `
-            <!-- Decks are in focus: Show cards ready for review -->
-            <div class="hero-badge">
-              <span class="pulse-dot"></span>
-              Daily Spaced Repetition • In Focus
-            </div>
-            <h1 class="hero-title">
-              ${totalDueCards > 0 
-                ? `You have <span class="highlight-count">${totalDueCards}</span> cards ready for review today!` 
-                : `All caught up for today! 🎉`}
-            </h1>
-            <p class="hero-subtitle">
-              ${totalDueCards > 0 
-                ? 'Reviewing every day locks concepts into your long-term memory using spaced repetition.'
-                : 'Great work on your focused decks! You can continue with Endless Practice or adjust your focused decks.'}
-            </p>
-            <div class="hero-actions">
-              ${totalDueCards > 0 ? `
-                <button class="btn btn-primary btn-lg" id="btn-start-daily">
-                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
-                  Start Daily Review (${totalDueCards} due)
-                </button>
-                <button class="btn btn-outline btn-lg" id="btn-start-endless-all">
-                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18.178 8c5.096 0 5.096 8 0 8-5.095 0-7.133-8-12.739-8-4.585 0-4.585 8 0 8 5.606 0 7.644-8 12.739-8z"></path></svg>
-                  Endless Practice
-                </button>
-              ` : `
-                <button class="btn btn-primary btn-lg" id="btn-start-endless-all">
-                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18.178 8c5.096 0 5.096 8 0 8-5.095 0-7.133-8-12.739-8-4.585 0-4.585 8 0 8 5.606 0 7.644-8 12.739-8z"></path></svg>
-                  Endless Practice
-                </button>
-              `}
-              <button class="btn btn-secondary btn-lg" id="btn-new-card-quick">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
-                Create New Card
+            ` : `
+              <button class="btn btn-primary btn-lg" id="btn-start-endless-all">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18.178 8c5.096 0 5.096 8 0 8-5.095 0-7.133-8-12.739-8-4.585 0-4.585 8 0 8 5.606 0 7.644-8 12.739-8z"></path></svg>
+                Endless Practice
               </button>
-            </div>
-          `}
+            `}
+            <button class="btn btn-secondary btn-lg" id="btn-new-card-quick">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+              Create New Card
+            </button>
+          </div>
         </div>
 
         <!-- Daily Streak & Goal Box with Device Clock Countdown -->
@@ -437,15 +349,15 @@ export async function renderDashboard(container, navigateTo) {
               <div class="progress-bar-fill" style="width: ${progressPercent}%;"></div>
             </div>
             <div class="progress-footer">
-              ${progressPercent >= 100 
-                ? '⭐ Daily goal achieved! Outstanding!' 
+              ${progressPercent >= 100
+                ? '⭐ Daily goal achieved! Outstanding!'
                 : `${Math.max(0, targetDailyGoal - cardsReviewedToday)} more cards to reach your daily goal`}
             </div>
           </div>
         </div>
       </section>
 
-      <!-- 2. Focus Control Bar -->
+      <!-- 2. Study Focus Filter Bar -->
       <section class="focus-control-bar">
         <div class="focus-control-left">
           <span class="focus-icon-target">🎯</span>
@@ -455,48 +367,44 @@ export async function renderDashboard(container, navigateTo) {
           </div>
         </div>
         <div class="focus-control-actions">
-          <button class="btn ${isFocusActive ? 'btn-secondary' : 'btn-primary'} btn-sm" id="btn-open-focus-modal">
+          <button class="btn btn-secondary btn-sm" id="btn-open-focus-modal">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="22" y1="12" x2="18" y2="12"></line><line x1="6" y1="12" x2="2" y2="12"></line><line x1="12" y1="6" x2="12" y2="2"></line><line x1="12" y1="22" x2="12" y2="18"></line></svg>
-            ${isFocusActive ? '🎯 Change Focus' : '+ Add Focus'}
+            ${isFocusActive ? '🎯 Change Focus' : '🎯 Filter by Deck'}
           </button>
           ${isFocusActive ? `
-            <button class="btn btn-ghost btn-sm" id="btn-clear-focus">
-              Clear Focus
+            <button class="btn btn-ghost btn-sm" id="btn-clear-focus" title="Clear focus filter and include all decks">
+              Study All Decks
             </button>
           ` : ''}
         </div>
       </section>
 
-      <!-- 3. Your Classes & Subjects (Swapped above graph) -->
+      <!-- 3. Your Classes & Subjects -->
       <section class="dashboard-section">
         <div class="section-header">
           <div>
-            <h2 class="section-title">Your Classes & Subjects</h2>
-            <p class="section-subtitle">Click "🎯 Focus" to set any class in focus for your daily review.</p>
+            <h2 class="section-title">Your Classes &amp; Decks</h2>
+            <p class="section-subtitle">Launch a study session for any class, or click "🎯 Focus" to filter your daily review.</p>
           </div>
           <button class="btn btn-outline btn-sm" id="btn-view-all-decks">
-            View Folders &amp; Decks &rarr;
+            Manage Folders &amp; Decks &rarr;
           </button>
         </div>
 
         <div class="classes-grid">
           ${rootGroups.map(group => {
             const childGroups = groups.filter(g => g.parentId === group.id);
-            const allSubIds = getSubgroupIdsSync(group.id);
+            const allSubIds = getSubgroupIdsSync(group.id, groups);
 
-            // Is the whole class focused?
             const isWholeClassFocused = focusedGroupIds.includes(group.id);
-
-            // Check which headers beneath this class are focused
             const focusedChildren = childGroups.filter(child => {
               if (focusedGroupIds.includes(child.id)) return true;
-              const childSubs = getSubgroupIdsSync(child.id);
+              const childSubs = getSubgroupIdsSync(child.id, groups);
               return Array.from(childSubs).some(sid => focusedGroupIds.includes(sid));
             });
             const isPartialFocus = !isWholeClassFocused && focusedChildren.length > 0;
 
-            // When partial focus is active, compute due count specifically for focused headers
-            const focusedChildIds = new Set(focusedChildren.flatMap(c => [c.id, ...Array.from(getSubgroupIdsSync(c.id))]));
+            const focusedChildIds = new Set(focusedChildren.flatMap(c => [c.id, ...Array.from(getSubgroupIdsSync(c.id, groups))]));
             const cardsForClassReview = isPartialFocus
               ? cards.filter(c => c.groupId && focusedChildIds.has(c.groupId))
               : cards.filter(c => c.groupId === group.id || allSubIds.has(c.groupId));
@@ -506,7 +414,7 @@ export async function renderDashboard(container, navigateTo) {
             const totalInClass = cards.filter(c => c.groupId === group.id || allSubIds.has(c.groupId)).reduce((sum, c) => sum + getCardCount(c), 0);
             const dueInClass = classDailyQueue.totalDailyCount;
 
-            const iconEmoji = group.icon === 'globe' ? '🌍' : group.icon === 'dna' ? '🧬' : group.icon === 'atom' ? '⚛️' : group.icon === 'palette' ? '🎨' : group.icon === 'compass' ? '🧭' : group.icon === 'microscope' ? '🔬' : '📚';
+            const iconEmoji = getGroupIcon(group, childGroups.length > 0);
             return `
               <div class="class-card ${isWholeClassFocused || isPartialFocus ? 'is-focused' : ''}" style="border-top-color: ${group.color || '#c05638'};">
                 <div class="class-card-header">
@@ -524,9 +432,9 @@ export async function renderDashboard(container, navigateTo) {
                 <div class="class-card-meta">
                   <span>${totalInClass} cards</span>
                   <span>•</span>
-                  <span>${childGroups.length} headers</span>
-                  ${isWholeClassFocused ? `<span>• <strong style="color: var(--primary);">Class in Focus</strong></span>` : ''}
-                  ${isPartialFocus ? `<span>• <strong style="color: var(--primary);">🎯 ${focusedChildren.length} of ${childGroups.length} in Focus</strong></span>` : ''}
+                  <span>${childGroups.length} ${childGroups.length === 1 ? 'subfolder' : 'subfolders'}</span>
+                  ${isWholeClassFocused ? `<span>• <strong style="color: var(--primary);">🎯 In Focus</strong></span>` : ''}
+                  ${isPartialFocus ? `<span>• <strong style="color: var(--primary);">🎯 ${focusedChildren.length} of ${childGroups.length} Focused</strong></span>` : ''}
                 </div>
 
                 <div class="class-card-actions">
@@ -534,35 +442,35 @@ export async function renderDashboard(container, navigateTo) {
                     Daily (${dueInClass})
                   </button>
                   <button class="btn btn-outline btn-sm btn-class-endless" data-group-id="${group.id}" data-partial-focus="${isPartialFocus ? Array.from(focusedChildIds).join(',') : ''}" title="Endless Practice">
-                    Endless
+                    Practice
                   </button>
-                  <button class="btn ${isWholeClassFocused || isPartialFocus ? 'btn-focused' : 'btn-outline'} btn-sm btn-class-focus-toggle" data-group-id="${group.id}" title="${isWholeClassFocused ? 'Remove focus from class' : 'Focus entire class'}">
-                    ${isWholeClassFocused ? '✓ Focused (All)' : (isPartialFocus ? `🎯 Focused (${focusedChildren.length})` : '🎯 Focus Class')}
+                  <button class="btn ${isWholeClassFocused || isPartialFocus ? 'btn-focused' : 'btn-outline'} btn-sm btn-class-focus-toggle" data-group-id="${group.id}" title="${isWholeClassFocused ? 'Remove focus from class' : 'Focus this class'}">
+                    ${isWholeClassFocused ? '✓ Focused' : (isPartialFocus ? `🎯 Focused (${focusedChildren.length})` : '🎯 Focus')}
                   </button>
-                  <button class="btn btn-ghost btn-sm btn-class-open" data-group-id="${group.id}" title="Open Folder">
-                    View &rarr;
+                  <button class="btn btn-ghost btn-sm btn-class-open" data-group-id="${group.id}" title="Open Folder in Deck Manager">
+                    Open &rarr;
                   </button>
                 </div>
 
                 ${childGroups.length > 0 ? `
                   <div class="class-card-headers-wrapper">
                     <button type="button" class="btn-toggle-class-headers" data-target="headers-list-${group.id}">
-                      <span>Headers beneath class (${childGroups.length})</span>
+                      <span>Decks &amp; Units (${childGroups.length})</span>
                       <span class="chevron">▾</span>
                     </button>
                     <div class="class-card-headers-list hidden" id="headers-list-${group.id}">
                       ${childGroups.map(child => {
                         const isChildFocused = focusedGroupIds.includes(child.id);
-                        const childSubs = getSubgroupIdsSync(child.id);
+                        const childSubs = getSubgroupIdsSync(child.id, groups);
                         const childCardsCount = cards.filter(c => c.groupId === child.id || childSubs.has(c.groupId)).length;
                         return `
                           <div class="class-header-item ${isChildFocused ? 'is-focused' : ''}">
                             <div class="class-header-item-left">
-                              <span style="font-size: 0.95rem; line-height: 1;">📄</span>
+                              <span style="font-size: 0.95rem; line-height: 1;">${getGroupIcon(child, childSubs.size > 0)}</span>
                               <span class="class-header-name" title="${escapeHtml(child.name)}">${escapeHtml(child.name)}</span>
                               <span class="class-header-count">${childCardsCount} cards</span>
                             </div>
-                            <button type="button" class="btn ${isChildFocused ? 'btn-focused' : 'btn-outline'} btn-xs btn-header-focus-toggle" data-header-id="${child.id}" data-parent-id="${group.id}" title="${isChildFocused ? 'Remove focus from this header' : 'Focus this header'}">
+                            <button type="button" class="btn ${isChildFocused ? 'btn-focused' : 'btn-outline'} btn-xs btn-header-focus-toggle" data-header-id="${child.id}" data-parent-id="${group.id}" title="${isChildFocused ? 'Remove focus from this deck' : 'Focus this deck'}">
                               ${isChildFocused ? '✓ Focused' : '🎯 Focus'}
                             </button>
                           </div>
@@ -592,7 +500,7 @@ export async function renderDashboard(container, navigateTo) {
           </div>
           <div class="stat-info">
             <div class="stat-number">${totalCards}</div>
-            <div class="stat-title">${isFocusActive ? 'Cards in Focus' : 'Cards in Focus (None)'}</div>
+            <div class="stat-title">${isFocusActive ? 'Cards in Focus' : 'Total Active Cards'}</div>
           </div>
         </div>
 
@@ -602,7 +510,7 @@ export async function renderDashboard(container, navigateTo) {
           </div>
           <div class="stat-info">
             <div class="stat-number">${totalDueCards}</div>
-            <div class="stat-title">${isFocusActive ? 'Due for Review' : 'Due for Review (Set focus)'}</div>
+            <div class="stat-title">Due for Review Today</div>
           </div>
         </div>
 
@@ -627,15 +535,14 @@ export async function renderDashboard(container, navigateTo) {
         </div>
       </section>
 
-      <!-- 5. 30-Day Study Calendar & Forecast (Pixel-perfect CSS Grid) -->
+      <!-- 5. 30-Day Study Calendar & Forecast -->
       <section class="forecast-calendar-section">
-        <!-- Floating Tooltip Container (Positioned in section to prevent scroll clipping) -->
         <div id="forecast-floating-tooltip" class="forecast-floating-tooltip" style="display: none;"></div>
 
         <div class="forecast-header">
           <div class="forecast-title-wrap">
-            <h2>30-Day Study Calendar & Forecast</h2>
-            <p>Spaced repetition schedule across the last 5 days, today, and the next 25 days${isFocusActive ? ' (filtered to focused decks)' : ''}.</p>
+            <h2>30-Day Study Calendar &amp; Forecast</h2>
+            <p>Spaced repetition schedule across the last 5 days, today, and the next 25 days (${isFocusActive ? 'filtered to focused decks' : 'all decks'}).</p>
           </div>
           <div class="forecast-legend">
             <div class="legend-item">
@@ -649,19 +556,6 @@ export async function renderDashboard(container, navigateTo) {
           </div>
         </div>
 
-        ${!isFocusActive ? `
-          <div class="forecast-no-focus-banner">
-            <div class="no-focus-banner-text">
-              <span class="no-focus-icon">🎯</span>
-              <div>
-                <h4>No decks currently in focus</h4>
-                <p>Put decks in focus to generate your daily review set and preview your 30-day spaced repetition schedule.</p>
-              </div>
-            </div>
-            <button class="btn btn-primary btn-sm" id="btn-forecast-set-focus">+ Add Focus</button>
-          </div>
-        ` : ''}
-
         <!-- Summary Metrics Row -->
         <div class="forecast-metrics-row">
           <div class="forecast-metric-item">
@@ -669,10 +563,10 @@ export async function renderDashboard(container, navigateTo) {
             <span class="forecast-metric-lbl">Past 5 Days Completed</span>
           </div>
           <div class="forecast-metric-item">
-            <span class="forecast-metric-val" style="color: ${isFocusActive ? 'var(--primary)' : 'var(--text-muted)'};">
-              ${isFocusActive ? totalDueCards : '0'}
+            <span class="forecast-metric-val" style="color: var(--primary);">
+              ${totalDueCards}
             </span>
-            <span class="forecast-metric-lbl">${isFocusActive ? 'Ready for Review Today' : 'Ready Today (Set Focus)'}</span>
+            <span class="forecast-metric-lbl">Ready for Review Today</span>
           </div>
           <div class="forecast-metric-item">
             <span class="forecast-metric-val">${future25Projected}</span>
@@ -684,10 +578,9 @@ export async function renderDashboard(container, navigateTo) {
           </div>
         </div>
 
-        <!-- Stacked Bar Chart with Pixel-Perfect 31-Column CSS Grid -->
+        <!-- Stacked Bar Chart with 31-Column CSS Grid -->
         <div class="chart-scroll-wrapper">
           <div class="forecast-chart-container">
-            <!-- Zones Header: exactly aligned to columns via CSS Grid -->
             <div class="chart-zones-header">
               <div class="zone-past">Last 5 Days</div>
               <div class="zone-today">
@@ -696,21 +589,19 @@ export async function renderDashboard(container, navigateTo) {
               <div class="zone-future">Next 25 Days</div>
             </div>
 
-            <!-- Chart Bars Track: 31 columns grid -->
             <div class="chart-bars-track">
-              <!-- Reference Grid Lines -->
               <div class="chart-grid-line" style="bottom: 33%;"></div>
               <div class="chart-grid-line" style="bottom: 66%;"></div>
-              
+
               ${daysData.map(d => {
-                const totalH = d.totalCount > 0 
-                  ? Math.max(16, Math.round((d.totalCount / dynamicScaleMax) * availableBarHeightPx)) 
+                const totalH = d.totalCount > 0
+                  ? Math.max(16, Math.round((d.totalCount / dynamicScaleMax) * availableBarHeightPx))
                   : 4;
-                const reviewH = d.totalCount > 0 
-                  ? Math.round((d.reviewCount / d.totalCount) * totalH) 
+                const reviewH = d.totalCount > 0
+                  ? Math.round((d.reviewCount / d.totalCount) * totalH)
                   : 0;
-                const newH = d.totalCount > 0 
-                  ? (totalH - reviewH) 
+                const newH = d.totalCount > 0
+                  ? (totalH - reviewH)
                   : 0;
 
                 const colClass = d.isToday ? 'chart-day-col col-today' : (d.isPast ? 'chart-day-col col-past' : 'chart-day-col');
@@ -739,7 +630,6 @@ export async function renderDashboard(container, navigateTo) {
               }).join('')}
             </div>
 
-            <!-- Axis Labels Row: 31 columns grid -->
             <div class="chart-axis-labels">
               ${daysData.map(d => `
                 <div class="axis-day-label ${d.isToday ? 'label-today' : ''}" title="${d.monthName} ${d.dayNum} (${d.statusLabel})">
@@ -755,7 +645,6 @@ export async function renderDashboard(container, navigateTo) {
 
   // -------------------------------------------------------------
   // Dynamic Floating Tooltip for Forecast Chart
-  // Guarantees zero clipping and crystal clear breakdown of new vs review cards
   // -------------------------------------------------------------
   const forecastSection = container.querySelector('.forecast-calendar-section');
   const floatingTooltip = container.querySelector('#forecast-floating-tooltip');
@@ -812,15 +701,12 @@ export async function renderDashboard(container, navigateTo) {
         const tooltipH = floatingTooltip.offsetHeight || 100;
 
         let left = (colRect.left - sectionRect.left) + (colRect.width / 2);
-        // Position above the column
         let top = (colRect.top - sectionRect.top) - tooltipH - 12;
 
-        // If top would be above the section or clipped, place below the column top
         if (top < 10) {
           top = (colRect.top - sectionRect.top) + 24;
         }
 
-        // Clamp horizontally so it stays cleanly inside forecastSection
         const minLeft = (tooltipW / 2) + 12;
         const maxLeft = sectionRect.width - (tooltipW / 2) - 12;
         left = Math.max(minLeft, Math.min(maxLeft, left));
@@ -842,7 +728,7 @@ export async function renderDashboard(container, navigateTo) {
   }
 
   // -------------------------------------------------------------
-  // Live Streak Countdown Timer (Device Clock)
+  // Live Streak Countdown Timer
   // -------------------------------------------------------------
   function updateStreakTimer() {
     const countdownEl = container.querySelector('#streak-reset-countdown');
@@ -864,8 +750,7 @@ export async function renderDashboard(container, navigateTo) {
   window.__streakTimerInterval = setInterval(updateStreakTimer, 1000);
 
   // -------------------------------------------------------------
-  // Clean Modal Popup Appended Directly to document.body
-  // Ensures 100% full-screen shading, no parent transform issues, and centered positioning.
+  // Study Focus Selection Modal
   // -------------------------------------------------------------
   const modalEl = document.createElement('div');
   modalEl.id = 'focus-hierarchy-modal';
@@ -876,8 +761,8 @@ export async function renderDashboard(container, navigateTo) {
         <div style="display: flex; align-items: center; gap: 0.75rem;">
           <span style="font-size: 1.5rem; line-height: 1;">🎯</span>
           <div>
-            <h3 style="font-family: var(--font-display); font-size: 1.15rem; font-weight: 700; margin: 0; color: var(--text-main);">Set Decks &amp; Headers in Focus</h3>
-            <p style="font-size: 0.8rem; color: var(--text-muted); margin: 0.2rem 0 0 0;">Select whole classes, or individual headers beneath a class, to focus your daily review.</p>
+            <h3 style="font-family: var(--font-display); font-size: 1.15rem; font-weight: 700; margin: 0; color: var(--text-main);">Filter Daily Review by Class or Deck</h3>
+            <p style="font-size: 0.8rem; color: var(--text-muted); margin: 0.2rem 0 0 0;">Select specific classes, units, or decks to focus on. Leave all unchecked to study All Decks.</p>
           </div>
         </div>
         <button class="btn-close" id="btn-close-focus-modal" title="Close dialog">&times;</button>
@@ -885,7 +770,7 @@ export async function renderDashboard(container, navigateTo) {
 
       <div class="modal-body focus-modal-body">
         <div style="margin-bottom: 0.75rem;">
-          <input type="text" class="form-input form-input-sm" id="input-focus-search" placeholder="🔍 Search classes or headers..." style="width: 100%; font-size: 0.82rem; padding: 0.45rem 0.75rem;" />
+          <input type="text" class="form-input form-input-sm" id="input-focus-search" placeholder="🔍 Search classes, units, or decks..." style="width: 100%; font-size: 0.82rem; padding: 0.45rem 0.75rem;" />
         </div>
 
         <div class="focus-modal-toolbar">
@@ -894,18 +779,16 @@ export async function renderDashboard(container, navigateTo) {
             <button type="button" class="btn btn-ghost btn-xs" id="btn-modal-expand-all">Expand All</button>
             <button type="button" class="btn btn-ghost btn-xs" id="btn-modal-collapse-all">Collapse All</button>
             <button type="button" class="btn btn-ghost btn-xs" id="btn-modal-select-all">Select All</button>
-            <button type="button" class="btn btn-ghost btn-xs" id="btn-modal-clear-all">Clear All</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="btn-modal-clear-all">Clear (All Decks)</button>
           </div>
         </div>
 
-        <div class="focus-tree-container" id="focus-tree-list">
-          <!-- Populated dynamically -->
-        </div>
+        <div class="focus-tree-container" id="focus-tree-list"></div>
       </div>
 
       <div class="modal-footer focus-modal-footer">
         <button type="button" class="btn btn-secondary" id="btn-modal-cancel">Cancel</button>
-        <button type="button" class="btn btn-primary" id="btn-modal-apply">Apply Focus</button>
+        <button type="button" class="btn btn-primary" id="btn-modal-apply">Apply Filter</button>
       </div>
     </div>
   `;
@@ -919,23 +802,21 @@ export async function renderDashboard(container, navigateTo) {
     if (!focusSelectionCount || !focusTreeList) return;
     const checkedBoxes = focusTreeList.querySelectorAll('.focus-tree-item-checkbox:checked');
     const count = checkedBoxes.length;
-    focusSelectionCount.textContent = `${count} ${count === 1 ? 'item' : 'items'} selected`;
+    focusSelectionCount.textContent = count === 0
+      ? '0 selected (Studying All Decks)'
+      : `${count} ${count === 1 ? 'deck' : 'decks'} selected`;
   }
 
   function buildTreeItemRows(parentId, depth = 1) {
     const children = groups.filter(g => g.parentId === parentId);
     const result = [];
     for (const child of children) {
-      const subIds = getSubgroupIdsSync(child.id);
+      const subIds = getSubgroupIdsSync(child.id, groups);
       const cardCount = cards.filter(c => c.groupId === child.id || subIds.has(c.groupId)).length;
       const hasChildren = groups.some(g => g.parentId === child.id);
 
-      let levelLabel = 'Header';
-      if (child.type === 'unit' || depth === 1) levelLabel = 'Header';
-      else if (child.type === 'lesson' || depth === 2) levelLabel = 'Lesson';
-      else levelLabel = (child.type || 'Sub').toUpperCase();
-
-      let icon = child.icon === 'microscope' ? '🔬' : child.icon === 'compass' ? '🧭' : child.icon === 'atom' ? '⚛️' : child.icon === 'palette' ? '🎨' : (hasChildren ? '📁' : '📄');
+      const levelLabel = getGroupLevelLabel(child.type || (depth === 1 ? 'unit' : 'lesson'));
+      const icon = getGroupIcon(child, hasChildren);
 
       result.push({
         id: child.id,
@@ -962,16 +843,14 @@ export async function renderDashboard(container, navigateTo) {
     const items = [];
 
     for (const root of roots) {
-      const subIds = getSubgroupIdsSync(root.id);
+      const subIds = getSubgroupIdsSync(root.id, groups);
       const totalClassCards = cards.filter(c => c.groupId === root.id || subIds.has(c.groupId)).length;
       const hasChildren = groups.some(g => g.parentId === root.id);
-
-      const iconEmoji = root.icon === 'globe' ? '🌍' : root.icon === 'dna' ? '🧬' : root.icon === 'microscope' ? '🔬' : root.icon === 'atom' ? '⚛️' : '📚';
 
       items.push({
         id: root.id,
         name: root.name,
-        icon: iconEmoji,
+        icon: getGroupIcon(root, hasChildren),
         level: 'class',
         depth: 0,
         levelLabel: 'Class',
@@ -983,7 +862,6 @@ export async function renderDashboard(container, navigateTo) {
       items.push(...buildTreeItemRows(root.id, 1));
     }
 
-    // Unassigned or custom decks
     const knownIds = new Set(items.map(i => i.id));
     const orphans = groups.filter(g => !knownIds.has(g.id));
     for (const orph of orphans) {
@@ -1006,9 +884,9 @@ export async function renderDashboard(container, navigateTo) {
       const paddingLeftRem = item.depth === 0 ? 0.75 : (item.depth * 1.6 + 0.75);
 
       return `
-        <div class="focus-tree-item level-${item.level} ${isChecked ? 'is-checked' : ''}" 
-             data-group-id="${item.id}" 
-             data-parent-id="${item.parentId || ''}" 
+        <div class="focus-tree-item level-${item.level} ${isChecked ? 'is-checked' : ''}"
+             data-group-id="${item.id}"
+             data-parent-id="${item.parentId || ''}"
              data-depth="${item.depth}"
              style="padding-left: ${paddingLeftRem}rem;">
           <div class="focus-tree-item-left">
@@ -1053,7 +931,6 @@ export async function renderDashboard(container, navigateTo) {
   }
 
   function _wireHierarchyTreeEvents() {
-    // Expand/collapse button click
     focusTreeList.querySelectorAll('.focus-tree-expand-btn').forEach(btn => {
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -1068,7 +945,6 @@ export async function renderDashboard(container, navigateTo) {
       });
     });
 
-    // Checkbox toggle & parent/child coordination
     const checkboxes = focusTreeList.querySelectorAll('.focus-tree-item-checkbox');
 
     function syncParentChild(changedCb) {
@@ -1077,8 +953,7 @@ export async function renderDashboard(container, navigateTo) {
       const row = changedCb.closest('.focus-tree-item');
       if (row) row.classList.toggle('is-checked', isChecked);
 
-      // 1. If this is a parent (has descendants), update all descendants
-      const descendantIds = getSubgroupIdsSync(gId);
+      const descendantIds = getSubgroupIdsSync(gId, groups);
       if (descendantIds.size > 0) {
         checkboxes.forEach(cb => {
           if (descendantIds.has(cb.value)) {
@@ -1088,7 +963,6 @@ export async function renderDashboard(container, navigateTo) {
         });
       }
 
-      // 2. If this is a child, coordinate with its parent
       const parentId = changedCb.dataset.parentId;
       if (parentId) {
         const parentCb = focusTreeList.querySelector(`.focus-tree-item-checkbox[value="${parentId}"]`);
@@ -1113,7 +987,6 @@ export async function renderDashboard(container, navigateTo) {
       cb.addEventListener('change', () => syncParentChild(cb));
     });
 
-    // Toggle row on item click
     focusTreeList.querySelectorAll('.focus-tree-item').forEach(row => {
       row.addEventListener('click', (e) => {
         if (e.target.closest('.focus-tree-expand-btn') || e.target.closest('.focus-tree-item-checkbox')) return;
@@ -1136,14 +1009,12 @@ export async function renderDashboard(container, navigateTo) {
     modalEl.classList.add('hidden');
   }
 
-  // Wire modal close buttons
   modalEl.querySelector('#btn-close-focus-modal')?.addEventListener('click', closeFocusModal);
   modalEl.querySelector('#btn-modal-cancel')?.addEventListener('click', closeFocusModal);
   modalEl.addEventListener('click', (e) => {
     if (e.target === modalEl) closeFocusModal();
   });
 
-  // Modal Expand All / Collapse All
   modalEl.querySelector('#btn-modal-expand-all')?.addEventListener('click', () => {
     collapsedGroupIds.clear();
     focusTreeList.querySelectorAll('.focus-tree-expand-btn').forEach(b => b.classList.remove('is-collapsed'));
@@ -1157,7 +1028,6 @@ export async function renderDashboard(container, navigateTo) {
     _applyCollapseState();
   });
 
-  // Modal Select All / Clear All
   modalEl.querySelector('#btn-modal-clear-all')?.addEventListener('click', () => {
     focusTreeList.querySelectorAll('.focus-tree-item-checkbox').forEach(cb => {
       cb.checked = false;
@@ -1174,7 +1044,6 @@ export async function renderDashboard(container, navigateTo) {
     updateModalSelectionCount();
   });
 
-  // Modal Search
   const inputSearch = modalEl.querySelector('#input-focus-search');
   if (inputSearch) {
     inputSearch.addEventListener('input', () => {
@@ -1186,13 +1055,11 @@ export async function renderDashboard(container, navigateTo) {
       }
       allRows.forEach(row => {
         const name = (row.querySelector('.focus-item-name')?.textContent || '').toLowerCase();
-        const matches = name.includes(term);
-        row.style.display = matches ? 'flex' : 'none';
+        row.style.display = name.includes(term) ? 'flex' : 'none';
       });
     });
   }
 
-  // Modal Apply Focus
   modalEl.querySelector('#btn-modal-apply')?.addEventListener('click', async () => {
     const checkedBoxes = focusTreeList.querySelectorAll('.focus-tree-item-checkbox:checked');
     const selectedIds = Array.from(checkedBoxes).map(cb => cb.value);
@@ -1202,10 +1069,7 @@ export async function renderDashboard(container, navigateTo) {
     renderDashboard(container, navigateTo);
   });
 
-  // Open modal button triggers
   container.querySelector('#btn-open-focus-modal')?.addEventListener('click', openFocusModal);
-  container.querySelector('#btn-hero-select-focus')?.addEventListener('click', openFocusModal);
-  container.querySelector('#btn-forecast-set-focus')?.addEventListener('click', openFocusModal);
 
   // -------------------------------------------------------------
   // Dashboard Action Handlers
@@ -1213,7 +1077,7 @@ export async function renderDashboard(container, navigateTo) {
   const btnStartDaily = container.querySelector('#btn-start-daily');
   if (btnStartDaily) {
     btnStartDaily.addEventListener('click', () => {
-      navigateTo('study', { mode: 'daily', focusedGroupIds });
+      navigateTo('study', { mode: 'daily', focusedGroupIds: isFocusActive ? focusedGroupIds : null });
     });
   }
 
@@ -1245,7 +1109,6 @@ export async function renderDashboard(container, navigateTo) {
     });
   }
 
-  // Remove focus tag chip click
   container.querySelectorAll('.focus-tag-remove').forEach(btn => {
     btn.addEventListener('click', async (e) => {
       e.stopPropagation();
@@ -1257,7 +1120,6 @@ export async function renderDashboard(container, navigateTo) {
     });
   });
 
-  // Clear focus button
   const btnClearFocus = container.querySelector('#btn-clear-focus');
   if (btnClearFocus) {
     btnClearFocus.addEventListener('click', async () => {
@@ -1267,17 +1129,14 @@ export async function renderDashboard(container, navigateTo) {
     });
   }
 
-  // Quick Class card focus toggle
   container.querySelectorAll('.btn-class-focus-toggle').forEach(btn => {
     btn.addEventListener('click', async () => {
       const gId = btn.dataset.groupId;
-      const childSubs = getSubgroupIdsSync(gId);
+      const childSubs = getSubgroupIdsSync(gId, groups);
       let updated;
       if (focusedGroupIds.includes(gId)) {
-        // Unfocus entire class
         updated = focusedGroupIds.filter(id => id !== gId && !childSubs.has(id));
       } else {
-        // Focus entire class (and remove individual child IDs so it cleanly holds the parent)
         updated = focusedGroupIds.filter(id => !childSubs.has(id));
         updated.push(gId);
       }
@@ -1287,7 +1146,6 @@ export async function renderDashboard(container, navigateTo) {
     });
   });
 
-  // Toggle inline headers beneath class
   container.querySelectorAll('.btn-toggle-class-headers').forEach(btn => {
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -1300,7 +1158,6 @@ export async function renderDashboard(container, navigateTo) {
     });
   });
 
-  // Toggle focus for an individual header beneath a class
   container.querySelectorAll('.btn-header-focus-toggle').forEach(btn => {
     btn.addEventListener('click', async (e) => {
       e.stopPropagation();
@@ -1308,10 +1165,8 @@ export async function renderDashboard(container, navigateTo) {
       const parentId = btn.dataset.parentId;
       let updated;
       if (focusedGroupIds.includes(hId)) {
-        // Remove focus from this header
         updated = focusedGroupIds.filter(id => id !== hId);
       } else {
-        // Focus this header: ensure the parent class is removed so only this specific header is focused
         updated = focusedGroupIds.filter(id => id !== parentId);
         updated.push(hId);
       }
@@ -1321,7 +1176,6 @@ export async function renderDashboard(container, navigateTo) {
     });
   });
 
-  // Class card actions
   container.querySelectorAll('.btn-class-daily').forEach(btn => {
     btn.addEventListener('click', () => {
       const partialFocus = btn.dataset.partialFocus;
@@ -1351,9 +1205,4 @@ export async function renderDashboard(container, navigateTo) {
       navigateTo('decks', { focusGroupId: btn.dataset.groupId });
     });
   });
-}
-
-function escapeHtml(str) {
-  if (!str) return '';
-  return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }

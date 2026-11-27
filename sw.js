@@ -4,7 +4,7 @@
  * and background asset updates via GitHub.
  */
 
-const CACHE_NAME = 'studycards-v24';
+const CACHE_NAME = 'studycards-v25';
 
 const STATIC_ASSETS = [
   './',
@@ -15,6 +15,7 @@ const STATIC_ASSETS = [
   './css/study.css',
   './css/responsive.css',
   './js/app.js',
+  './js/utils.js',
   './js/models.js',
   './js/storage.js',
   './js/srs.js',

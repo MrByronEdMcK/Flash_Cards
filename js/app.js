@@ -9,6 +9,7 @@ import { TreeView } from './ui/treeView.js';
 import { CardEditorModal } from './ui/cardEditor.js';
 import { StudyView } from './ui/studyView.js';
 import { ModalManager } from './ui/modal.js';
+import { confirmDialog, showToast } from './utils.js';
 
 class FlashcardApp {
   constructor() {
@@ -51,7 +52,6 @@ class FlashcardApp {
     this.currentView = view;
     this.viewOptions = options;
 
-    // Update active nav button
     document.querySelectorAll('.nav-link').forEach(link => {
       link.classList.toggle('active', link.dataset.view === view);
     });
@@ -71,6 +71,11 @@ class FlashcardApp {
   }
 
   _setupNavbar() {
+    const brand = document.querySelector('.nav-brand');
+    if (brand) {
+      brand.addEventListener('click', () => this.navigate('dashboard'));
+    }
+
     document.querySelectorAll('.nav-link').forEach(link => {
       link.addEventListener('click', (e) => {
         e.preventDefault();
@@ -79,11 +84,11 @@ class FlashcardApp {
       });
     });
 
-    // Nav actions
     const btnNewCard = document.getElementById('nav-btn-new-card');
     if (btnNewCard) {
       btnNewCard.addEventListener('click', () => {
-        this.cardEditor.open({});
+        const defaultGroupId = this.currentView === 'decks' ? this.treeView?.selectedGroupId : null;
+        this.cardEditor.open({ defaultGroupId });
       });
     }
 
@@ -128,7 +133,6 @@ class FlashcardApp {
   }
 
   _setupGlobalEvents() {
-    // Custom events from components
     window.addEventListener('open-card-editor', (e) => {
       this.cardEditor.open(e.detail || {});
     });
@@ -148,8 +152,16 @@ class FlashcardApp {
     window.addEventListener('delete-group-request', async (e) => {
       const g = await storage.getGroup(e.detail.groupId);
       const name = g ? g.name : 'this folder';
-      if (confirm(`Are you sure you want to delete "${name}" and all of its sub-folders and cards?`)) {
+      const confirmed = await confirmDialog({
+        title: 'Delete Deck / Folder',
+        message: `Are you sure you want to delete "${name}" and all of its nested decks and cards? This cannot be undone.`,
+        confirmText: 'Delete Folder',
+        cancelText: 'Cancel',
+        danger: true
+      });
+      if (confirmed) {
         await storage.deleteGroup(e.detail.groupId, true);
+        showToast(`Deleted "${name}"`, 'info');
         if (this.currentView === 'decks') {
           this.treeView.selectedGroupId = null;
           await this.treeView.render();
@@ -196,8 +208,6 @@ class FlashcardApp {
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', () => {
         navigator.serviceWorker.register('./sw.js').then((registration) => {
-          console.log('[SW] ServiceWorker registered with scope:', registration.scope);
-
           registration.addEventListener('updatefound', () => {
             const newWorker = registration.installing;
             if (!newWorker) return;
@@ -243,21 +253,18 @@ class FlashcardApp {
       installBtn.addEventListener('click', async () => {
         if (!deferredPrompt) return;
         deferredPrompt.prompt();
-        const { outcome } = await deferredPrompt.userChoice;
-        console.log(`[PWA] Install prompt outcome: ${outcome}`);
+        await deferredPrompt.userChoice;
         deferredPrompt = null;
         installBtn.classList.add('hidden');
       });
     }
 
     window.addEventListener('appinstalled', () => {
-      console.log('[PWA] StudyCards was installed successfully');
       if (installBtn) installBtn.classList.add('hidden');
     });
   }
 }
 
-// Bootstrap on DOMContentLoaded
 document.addEventListener('DOMContentLoaded', () => {
   const app = new FlashcardApp();
   window.app = app;

@@ -1,48 +1,26 @@
 /**
  * Hierarchical Tree View & Deck Manager
  * Supports unlimited nesting: Class -> Unit -> Lesson -> Concept -> ...
+ * Includes Breadcrumb navigation, Live Card Search & Filtering, Styled Cloze Pills, and Image Thumbnail Previews.
  */
 
 import { storage } from '../storage.js';
 import { isCardDue, formatInterval, getDailyReviewQueue, getDateString } from '../srs.js';
 import { getCardCount, getDueCountForCard, getReviewItemsForCard } from '../models.js';
+import {
+  escapeHtml,
+  cleanCardText,
+  formatClozePreviewHtml,
+  getSubgroupIdsSync,
+  getGroupAncestors,
+  getGroupLevelLabel,
+  getCardImages,
+  openImageLightbox,
+  confirmDialog,
+  showToast
+} from '../utils.js';
 
-export function openImageLightbox(imgUrl, title = 'Image Preview') {
-  if (!imgUrl) return;
-  let lightbox = document.getElementById('image-lightbox-modal');
-  if (!lightbox) {
-    lightbox = document.createElement('div');
-    lightbox.id = 'image-lightbox-modal';
-    lightbox.className = 'image-lightbox-modal hidden';
-    lightbox.innerHTML = `
-      <div class="lightbox-overlay"></div>
-      <div class="lightbox-container animate-scale-up">
-        <div class="lightbox-top-bar">
-          <span class="lightbox-title">${escapeHtml(title)}</span>
-          <button type="button" class="lightbox-close-btn" id="btn-close-lightbox">&times;</button>
-        </div>
-        <div class="lightbox-image-wrap">
-          <img src="" id="lightbox-full-img" alt="Attached Image" />
-        </div>
-      </div>
-    `;
-    document.body.appendChild(lightbox);
-    const close = () => lightbox.classList.add('hidden');
-    lightbox.querySelector('.lightbox-overlay').onclick = close;
-    lightbox.querySelector('#btn-close-lightbox').onclick = close;
-    window.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && !lightbox.classList.contains('hidden')) {
-        close();
-      }
-    });
-  }
-
-  const imgEl = lightbox.querySelector('#lightbox-full-img');
-  const titleEl = lightbox.querySelector('.lightbox-title');
-  if (imgEl) imgEl.src = imgUrl;
-  if (titleEl) titleEl.textContent = title;
-  lightbox.classList.remove('hidden');
-}
+export { openImageLightbox };
 
 export class TreeView {
   constructor(container, navigateTo) {
@@ -54,6 +32,11 @@ export class TreeView {
     this.descendantsOfDragged = null;
     this.dragHoverExpandTimer = null;
     this.statsMode = localStorage.getItem('studyCards_treeStatsMode') || 'full'; // 'full', 'compact', 'hidden'
+
+    // Card Search & Filter state
+    this.searchQuery = '';
+    this.filterType = 'all';
+    this.filterStatus = 'all';
   }
 
   async render(options = {}) {
@@ -64,11 +47,19 @@ export class TreeView {
 
     const groups = await storage.getGroups();
     const cards = await storage.getCards();
+    const settings = await storage.getSettings();
+    const reviewLogs = await storage.getReviewLogs();
+    const todayStr = getDateString();
 
-    // If no group selected, select first root group or null
-    if (!this.selectedGroupId && groups.length > 0) {
+    if ((!this.selectedGroupId || !groups.some(g => g.id === this.selectedGroupId)) && groups.length > 0) {
       this.selectedGroupId = groups[0].id;
       this.expandedGroupIds.add(groups[0].id);
+    }
+
+    // Ensure all ancestors of the selected group are expanded so it is visible in the tree
+    if (this.selectedGroupId) {
+      const ancestors = getGroupAncestors(this.selectedGroupId, groups);
+      ancestors.forEach(a => this.expandedGroupIds.add(a.id));
     }
 
     // Build hierarchy with order-awareness
@@ -95,15 +86,12 @@ export class TreeView {
     }
     rootGroups.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
 
-    // Calculate card counts (including subtree)
+    // Calculate card counts in memory (eliminates N+1 IndexedDB queries)
     const cardCounts = {};
     const dueCounts = {};
-    const settings = await storage.getSettings();
-    const reviewLogs = await storage.getReviewLogs();
-    const todayStr = getDateString();
 
     for (const group of groups) {
-      const subIds = await storage.getSubgroupIds(group.id);
+      const subIds = getSubgroupIdsSync(group.id, groups);
       subIds.add(group.id);
       const groupCards = cards.filter(c => subIds.has(c.groupId));
       const groupReviewItems = groupCards.flatMap(c => getReviewItemsForCard(c));
@@ -113,27 +101,21 @@ export class TreeView {
     }
 
     const activeGroup = groups.find(g => g.id === this.selectedGroupId);
-
-    // Get all cards in the selected group AND all its nested sub-folders
-    const subgroupIds = activeGroup ? await storage.getSubgroupIds(activeGroup.id) : new Set();
+    const subgroupIds = activeGroup ? getSubgroupIdsSync(activeGroup.id, groups) : new Set();
     const allRelevantGroupIds = new Set(activeGroup ? [activeGroup.id, ...subgroupIds] : []);
     const subtreeCards = cards.filter(c => allRelevantGroupIds.has(c.groupId));
-    const directCards = activeGroup ? cards.filter(c => c.groupId === activeGroup.id) : [];
 
-    // Group cards that belong to sub-folders
-    const subgroupCardsMap = new Map();
-    for (const card of subtreeCards) {
-      if (card.groupId !== activeGroup.id) {
-        if (!subgroupCardsMap.has(card.groupId)) {
-          subgroupCardsMap.set(card.groupId, []);
-        }
-        subgroupCardsMap.get(card.groupId).push(card);
-      }
-    }
+    // Store current context for fast live filtering without full DOM rebuild
+    this._currentContext = {
+      activeGroup,
+      subtreeCards,
+      groupMap,
+      groups
+    };
 
     const totalReviewCards = subtreeCards.reduce((sum, c) => sum + getCardCount(c), 0);
     const countBadgeText = totalReviewCards > subtreeCards.length
-      ? `${subtreeCards.length} flashcards (${totalReviewCards} review cards)`
+      ? `${subtreeCards.length} flashcards (${totalReviewCards} review items)`
       : `${subtreeCards.length} ${subtreeCards.length === 1 ? 'card' : 'cards'}`;
 
     this.container.innerHTML = `
@@ -148,7 +130,7 @@ export class TreeView {
               </span>
             </div>
             <div class="tree-header-actions" style="display: flex; align-items: center; gap: 0.35rem;">
-              <button type="button" class="btn btn-ghost btn-xs btn-tree-stats-toggle" id="btn-toggle-tree-stats" title="Show/Hide Badges: Full Stats ➔ Compact ➔ Titles Only (Max Space)">
+              <button type="button" class="btn btn-ghost btn-xs btn-tree-stats-toggle" id="btn-toggle-tree-stats" title="Show/Hide Badges: Full Stats ➔ Compact ➔ Titles Only">
                 <span id="tree-stats-icon">${this.statsMode === 'hidden' ? '🙈' : (this.statsMode === 'compact' ? '📊' : '👁️')}</span>
                 <span id="tree-stats-label">${this.statsMode === 'hidden' ? 'Titles Only' : (this.statsMode === 'compact' ? 'Compact' : 'Full')}</span>
               </button>
@@ -176,7 +158,7 @@ export class TreeView {
 
         <!-- Right Main: Selected Group Content & Cards List -->
         <main class="tree-main-content">
-          ${activeGroup ? this._renderActiveGroupHeader(activeGroup, cardCounts, dueCounts) : `
+          ${activeGroup ? this._renderActiveGroupHeader(activeGroup, cardCounts, dueCounts, groupMap) : `
             <div class="empty-selection-placeholder">
               <h3>Select a deck or folder from the left to view cards and start studying.</h3>
             </div>
@@ -186,10 +168,10 @@ export class TreeView {
           <div class="cards-list-section">
             <div class="cards-list-header">
               <div>
-                <h4>Cards in this deck (${countBadgeText})</h4>
-                ${subgroupCardsMap.size > 0 ? `
+                <h4>Cards in this deck (<span id="cards-filtered-count-badge">${countBadgeText}</span>)</h4>
+                ${subgroupIds.size > 0 ? `
                   <p class="cards-list-subtitle" style="font-size: 0.82rem; color: var(--text-muted); margin-top: 2px;">
-                    Showing cards from this deck and all nested sub-folders.
+                    Showing cards from this folder and its nested decks.
                   </p>
                 ` : ''}
               </div>
@@ -198,13 +180,177 @@ export class TreeView {
               </button>
             </div>
 
-            ${this._renderCardsListContent(activeGroup, subtreeCards, directCards, subgroupCardsMap, groupMap)}
+            ${subtreeCards.length > 0 ? `
+              <!-- Card Search & Filter Toolbar -->
+              <div class="cards-filter-toolbar">
+                <div class="cards-search-box">
+                  <svg class="cards-search-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+                  <input type="text" class="form-input cards-search-input" id="input-cards-search" placeholder="Search cards by question, answer, or tag..." value="${escapeHtml(this.searchQuery)}" />
+                </div>
+
+                <div class="cards-filter-controls">
+                  <select class="form-input cards-filter-select" id="select-cards-type-filter" title="Filter by Card Type">
+                    <option value="all" ${this.filterType === 'all' ? 'selected' : ''}>All Types</option>
+                    <option value="basic" ${this.filterType === 'basic' ? 'selected' : ''}>Basic</option>
+                    <option value="reversible" ${this.filterType === 'reversible' ? 'selected' : ''}>Reversible</option>
+                    <option value="cloze" ${this.filterType === 'cloze' ? 'selected' : ''}>Cloze</option>
+                    <option value="image_occlusion" ${this.filterType === 'image_occlusion' ? 'selected' : ''}>Image Occlusion</option>
+                    <option value="has_image" ${this.filterType === 'has_image' ? 'selected' : ''}>Has Image</option>
+                  </select>
+
+                  <select class="form-input cards-filter-select" id="select-cards-status-filter" title="Filter by Review Status">
+                    <option value="all" ${this.filterStatus === 'all' ? 'selected' : ''}>All Statuses</option>
+                    <option value="due" ${this.filterStatus === 'due' ? 'selected' : ''}>Due Today</option>
+                    <option value="new" ${this.filterStatus === 'new' ? 'selected' : ''}>New / Unlearned</option>
+                    <option value="learning" ${this.filterStatus === 'learning' ? 'selected' : ''}>In Learning</option>
+                    <option value="mastered" ${this.filterStatus === 'mastered' ? 'selected' : ''}>Scheduled / Mastered</option>
+                  </select>
+
+                  <button type="button" class="btn btn-ghost btn-xs ${this._isFilterActive() ? '' : 'hidden'}" id="btn-clear-card-filters" title="Reset search and filters">
+                    ✕ Reset
+                  </button>
+                </div>
+              </div>
+            ` : ''}
+
+            <div id="cards-list-dynamic-body">
+              ${this._renderFilteredCardsBody()}
+            </div>
           </div>
         </main>
       </div>
     `;
 
     this._attachEventListeners(groups);
+  }
+
+  _isFilterActive() {
+    return Boolean(this.searchQuery.trim()) || this.filterType !== 'all' || this.filterStatus !== 'all';
+  }
+
+  _filterCards(cards) {
+    const query = this.searchQuery.trim().toLowerCase();
+    const typeFilter = this.filterType;
+    const statusFilter = this.filterStatus;
+
+    return cards.filter(card => {
+      // 1. Type filter
+      if (typeFilter !== 'all') {
+        if (typeFilter === 'has_image') {
+          const imgs = getCardImages(card);
+          if (imgs.length === 0 && card.type !== 'image_occlusion') return false;
+        } else if (typeFilter === 'basic') {
+          if (card.type !== 'basic' && card.type !== 'image') return false;
+        } else if (card.type !== typeFilter) {
+          return false;
+        }
+      }
+
+      // 2. Status filter
+      if (statusFilter !== 'all') {
+        const srs = card.srs || { state: 'new', interval: 0 };
+        const isNew = srs.state === 'new' || (srs.interval === 0 && (srs.reps || 0) === 0);
+        const isLearning = srs.state === 'learning' || srs.state === 'relearning' || (srs.interval === 0 && (srs.reps || 0) > 0);
+        const dueCount = getDueCountForCard(card);
+
+        if (statusFilter === 'due' && dueCount === 0) return false;
+        if (statusFilter === 'new' && !isNew) return false;
+        if (statusFilter === 'learning' && !isLearning) return false;
+        if (statusFilter === 'mastered' && (isNew || isLearning || (srs.interval || 0) === 0)) return false;
+      }
+
+      // 3. Search query
+      if (query) {
+        const frontText = (card.front || '').toLowerCase();
+        const backText = (card.back || '').toLowerCase();
+        const clozeText = (card.clozeText || '').toLowerCase();
+        const hintText = (card.hint || '').toLowerCase();
+        const tagsText = (card.tags || []).join(' ').toLowerCase();
+        if (
+          !frontText.includes(query) &&
+          !backText.includes(query) &&
+          !clozeText.includes(query) &&
+          !hintText.includes(query) &&
+          !tagsText.includes(query)
+        ) {
+          return false;
+        }
+      }
+
+      return true;
+    });
+  }
+
+  _renderFilteredCardsBody() {
+    if (!this._currentContext) return '';
+    const { activeGroup, subtreeCards, groupMap } = this._currentContext;
+    const filteredCards = this._filterCards(subtreeCards);
+
+    if (subtreeCards.length === 0) {
+      return `
+        <div class="cards-grid">
+          <div class="empty-cards-state">
+            <div class="empty-icon">📇</div>
+            <p>No cards in this folder or its sub-folders yet.</p>
+            <button class="btn btn-outline btn-sm" id="btn-add-card-empty">+ Add Your First Card</button>
+          </div>
+        </div>
+      `;
+    }
+
+    if (filteredCards.length === 0) {
+      return `
+        <div class="cards-grid">
+          <div class="empty-cards-state">
+            <div class="empty-icon">🔍</div>
+            <p>No cards match your current search or filter.</p>
+            <button class="btn btn-outline btn-sm" id="btn-reset-filters-empty">Clear Search &amp; Filters</button>
+          </div>
+        </div>
+      `;
+    }
+
+    const directCards = activeGroup ? filteredCards.filter(c => c.groupId === activeGroup.id) : [];
+    const subgroupCardsMap = new Map();
+    for (const card of filteredCards) {
+      if (!activeGroup || card.groupId !== activeGroup.id) {
+        if (!subgroupCardsMap.has(card.groupId)) {
+          subgroupCardsMap.set(card.groupId, []);
+        }
+        subgroupCardsMap.get(card.groupId).push(card);
+      }
+    }
+
+    return this._renderCardsListContent(activeGroup, filteredCards, directCards, subgroupCardsMap, groupMap);
+  }
+
+  _updateFilteredCardsInPlace() {
+    if (!this._currentContext) return;
+    const { subtreeCards } = this._currentContext;
+    const filteredCards = this._filterCards(subtreeCards);
+
+    const badgeEl = this.container.querySelector('#cards-filtered-count-badge');
+    if (badgeEl) {
+      if (this._isFilterActive()) {
+        badgeEl.textContent = `Showing ${filteredCards.length} of ${subtreeCards.length} cards`;
+      } else {
+        const totalReviewCards = subtreeCards.reduce((sum, c) => sum + getCardCount(c), 0);
+        badgeEl.textContent = totalReviewCards > subtreeCards.length
+          ? `${subtreeCards.length} flashcards (${totalReviewCards} review items)`
+          : `${subtreeCards.length} ${subtreeCards.length === 1 ? 'card' : 'cards'}`;
+      }
+    }
+
+    const btnClear = this.container.querySelector('#btn-clear-card-filters');
+    if (btnClear) {
+      btnClear.classList.toggle('hidden', !this._isFilterActive());
+    }
+
+    const bodyEl = this.container.querySelector('#cards-list-dynamic-body');
+    if (bodyEl) {
+      bodyEl.innerHTML = this._renderFilteredCardsBody();
+      this._wireCardListEvents();
+    }
   }
 
   _renderTreeNodes(nodes, cardCounts, dueCounts, depth) {
@@ -240,10 +386,12 @@ export class TreeView {
             }
           }
 
+          const typeLabel = getGroupLevelLabel(node.type).toUpperCase();
+
           return `
             <li class="tree-node-item" data-group-id="${node.id}">
-              <div class="tree-node-row ${isSelected ? 'selected' : ''}" 
-                   draggable="true" 
+              <div class="tree-node-row ${isSelected ? 'selected' : ''}"
+                   draggable="true"
                    data-drag-id="${node.id}"
                    title="${escapeHtml(node.name)} (${totalCards} cards, ${dueCards} due)">
                 <span class="tree-drag-handle" title="Drag to reorganise folder" aria-label="Drag handle">
@@ -259,9 +407,9 @@ export class TreeView {
                 <button class="tree-expand-btn ${hasChildren ? '' : 'invisible'}" data-toggle-id="${node.id}" title="${isExpanded ? 'Collapse' : 'Expand'}">
                   ${isExpanded ? '▼' : '▶'}
                 </button>
-                
+
                 <div class="tree-node-title" data-select-id="${node.id}">
-                  <span class="tree-type-pill pill-${node.type || 'custom'}">${(node.type || 'deck').toUpperCase()}</span>
+                  <span class="tree-type-pill pill-${node.type || 'custom'}">${typeLabel}</span>
                   <span class="tree-node-name" title="${escapeHtml(node.name)}">${escapeHtml(node.name)}</span>
                 </div>
 
@@ -276,14 +424,32 @@ export class TreeView {
     `;
   }
 
-  _renderActiveGroupHeader(group, cardCounts, dueCounts) {
+  _renderActiveGroupHeader(group, cardCounts, dueCounts, groupMap) {
     const totalCards = cardCounts[group.id] || 0;
     const dueCards = dueCounts[group.id] || 0;
+    const ancestors = getGroupAncestors(group.id, groupMap);
 
     return `
       <div class="group-detail-header">
         <div class="group-detail-meta">
-          <span class="group-tag-type">${(group.type || 'deck').toUpperCase()}</span>
+          ${ancestors.length > 1 ? `
+            <nav class="deck-breadcrumbs" aria-label="Breadcrumb">
+              ${ancestors.map((anc, idx) => {
+                const isLast = idx === ancestors.length - 1;
+                if (isLast) {
+                  return `<span class="breadcrumb-current">${escapeHtml(anc.name)}</span>`;
+                }
+                return `
+                  <button type="button" class="breadcrumb-link" data-select-id="${anc.id}" title="Go to ${escapeHtml(anc.name)}">
+                    ${escapeHtml(anc.name)}
+                  </button>
+                  <span class="breadcrumb-sep">›</span>
+                `;
+              }).join('')}
+            </nav>
+          ` : ''}
+
+          <span class="group-tag-type">${getGroupLevelLabel(group.type).toUpperCase()}</span>
           <h2 class="group-title">${escapeHtml(group.name)}</h2>
           <div class="group-counts">
             <span><strong>${totalCards}</strong> total cards (including sub-folders)</span>
@@ -301,11 +467,11 @@ export class TreeView {
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18.178 8c5.096 0 5.096 8 0 8-5.095 0-7.133-8-12.739-8-4.585 0-4.585 8 0 8 5.606 0 7.644-8 12.739-8z"></path></svg>
             Endless Practice
           </button>
-          
+
           <div class="dropdown-wrapper">
             <button class="btn btn-secondary btn-icon" id="btn-group-more" title="More Options">⚙️</button>
             <div class="dropdown-menu" id="group-more-menu">
-              <button class="dropdown-item" id="btn-add-subgroup">+ Add Sub-level (${this._getNextLevelName(group.type)})</button>
+              <button class="dropdown-item" id="btn-add-subgroup">+ Add Sub-folder (${this._getNextLevelName(group.type)})</button>
               <button class="dropdown-item" id="btn-export-group">📤 Export Deck (JSON)</button>
               <button class="dropdown-item" id="btn-edit-group">✏️ Rename / Edit</button>
               <div class="dropdown-divider"></div>
@@ -325,55 +491,15 @@ export class TreeView {
     return 'Sub-deck';
   }
 
-  _cleanCardText(str) {
-    if (!str || typeof str !== 'string') return '';
-    return str
-      .replace(/<img\b[^>]*>/gi, '')
-      .replace(/<[^>]+>/g, '')
-      .replace(/&nbsp;/g, ' ')
-      .trim();
-  }
-
-  _getCardImages(card) {
-    if (Array.isArray(card.images) && card.images.length > 0) {
-      return card.images;
-    }
-    if (card.imageUrl) {
-      return [{
-        id: 'img_primary',
-        url: card.imageUrl,
-        side: card.imageSide || 'back',
-        name: 'Image Attachment 1'
-      }];
-    }
-    const extracted = [];
-    const scan = (html, side) => {
-      if (!html || typeof html !== 'string' || !html.includes('<img')) return;
-      const matches = Array.from(html.matchAll(/<img\s+[^>]*?src=["']([^"']+)["'][^>]*>/gi));
-      for (const m of matches) {
-        extracted.push({
-          id: `img_${extracted.length + 1}`,
-          url: m[1],
-          side: side,
-          name: `Image Attachment ${extracted.length + 1}`
-        });
-      }
-    };
-    scan(card.front, 'front');
-    scan(card.back, 'back');
-    scan(card.clozeText, 'front');
-    return extracted;
-  }
-
   _renderAttachmentTile(img) {
     const isFront = img.side === 'front';
     const sideLabel = isFront ? 'Question' : 'Answer';
     return `
-      <div class="card-attachment-tile" data-img-url="${escapeHtml(img.url)}" title="Click to view full image (${sideLabel})">
-        <span class="attachment-tile-icon">🖼️</span>
-        <span class="attachment-tile-name">${escapeHtml(img.name || 'Image Attachment')}</span>
+      <div class="card-attachment-tile card-attachment-thumb-tile" data-img-url="${escapeHtml(img.url)}" title="Click to zoom full image (${sideLabel})">
+        <img src="${escapeHtml(img.url)}" alt="${escapeHtml(img.name || 'Image')}" class="attachment-tile-thumb" loading="lazy" />
+        <span class="attachment-tile-name">${escapeHtml(img.name || 'Image')}</span>
         <span class="attachment-tile-side ${img.side}">${sideLabel}</span>
-        <span class="attachment-tile-zoom-btn">🔍 View</span>
+        <span class="attachment-tile-zoom-btn">🔍</span>
       </div>
     `;
   }
@@ -403,17 +529,17 @@ export class TreeView {
       badgeClass = 'badge-neutral';
     }
 
-    const frontClean = this._cleanCardText(card.front);
-    const backClean = this._cleanCardText(card.back);
-    const images = this._getCardImages(card);
+    const frontClean = cleanCardText(card.front);
+    const backClean = cleanCardText(card.back);
+    const images = getCardImages(card);
     const frontImages = images.filter(img => img.side === 'front');
     const backImages = images.filter(img => img.side !== 'front');
 
     let previewContent = '';
     if (card.type === 'cloze') {
-      const clozeClean = this._cleanCardText(card.clozeText || card.front);
+      const clozeFormatted = formatClozePreviewHtml(card.clozeText || card.front);
       previewContent = `
-        <div class="card-item-front">${escapeHtml(clozeClean)}</div>
+        <div class="card-item-front cloze-preview-line">${clozeFormatted}</div>
         ${images.length > 0 ? `
           <div class="card-attachments-row">
             ${images.map(img => this._renderAttachmentTile(img)).join('')}
@@ -424,15 +550,14 @@ export class TreeView {
     } else if (card.type === 'image_occlusion') {
       previewContent = `
         <div class="card-item-front">
-          <strong>[Image Occlusion Card]</strong> ${escapeHtml(frontClean || 'Diagram')}
-          <div class="occ-preview-thumbnail" style="margin-top: 6px;">
-            <img src="${escapeHtml(card.imageUrl)}" alt="Diagram" style="max-height: 80px; border-radius: 4px; object-fit: cover; cursor: pointer;" class="preview-clickable-img" data-img-url="${escapeHtml(card.imageUrl)}"/>
-            <span class="occ-box-count">${(card.imageOcclusions || []).length} occlusion boxes (${totalCount} review cards)</span>
+          <div>${escapeHtml(frontClean || 'Identify Diagram Labels')}</div>
+          <div class="occ-preview-thumbnail" style="margin-top: 8px; display: flex; align-items: center; gap: 0.65rem;">
+            <img src="${escapeHtml(card.imageUrl)}" alt="Diagram" style="max-height: 72px; max-width: 120px; border-radius: 6px; object-fit: cover; cursor: zoom-in; border: 1px solid var(--border-color);" class="preview-clickable-img" data-img-url="${escapeHtml(card.imageUrl)}"/>
+            <span class="occ-box-count" style="font-size: 0.8rem; color: var(--text-muted); font-weight: 500;">${(card.imageOcclusions || []).length} masked labels (${totalCount} review cards)</span>
           </div>
         </div>
       `;
     } else {
-      // Basic, Reversible, or Image Card
       previewContent = `
         <div class="card-item-front">
           ${frontClean ? `<div>${escapeHtml(frontClean)}</div>` : ''}
@@ -454,10 +579,12 @@ export class TreeView {
       `;
     }
 
+    const displayTypeLabel = card.type === 'image' ? 'BASIC + IMAGE' : (card.type || 'basic').replace('_', ' ').toUpperCase();
+
     return `
       <div class="card-item-box" data-card-id="${card.id}">
         <div class="card-item-top">
-          <span class="badge badge-card-type">${(card.type || 'basic').replace('_', ' ').toUpperCase()}</span>
+          <span class="badge badge-card-type">${displayTypeLabel}</span>
           <span class="badge ${badgeClass}">
             ${badgeText}
           </span>
@@ -469,7 +596,7 @@ export class TreeView {
 
         <div class="card-item-actions">
           <button class="btn btn-ghost btn-xs btn-reset-card" data-card-id="${card.id}" title="Reset review data to new">🔄 Reset</button>
-          <button class="btn btn-ghost btn-xs btn-edit-card" data-card-id="${card.id}">Edit</button>
+          <button class="btn btn-ghost btn-xs btn-edit-card" data-card-id="${card.id}">✏️ Edit</button>
           <button class="btn btn-ghost btn-xs text-danger btn-delete-card" data-card-id="${card.id}">Delete</button>
         </div>
       </div>
@@ -477,19 +604,6 @@ export class TreeView {
   }
 
   _renderCardsListContent(activeGroup, subtreeCards, directCards, subgroupCardsMap, groupMap) {
-    if (subtreeCards.length === 0) {
-      return `
-        <div class="cards-grid">
-          <div class="empty-cards-state">
-            <div class="empty-icon">📇</div>
-            <p>No cards in this folder or its sub-folders yet.</p>
-            <button class="btn btn-outline btn-sm" id="btn-add-card-empty">+ Add Your First Card</button>
-          </div>
-        </div>
-      `;
-    }
-
-    // If there are no cards in sub-folders (all cards are directly in this group)
     if (subgroupCardsMap.size === 0) {
       return `
         <div class="cards-grid">
@@ -498,21 +612,19 @@ export class TreeView {
       `;
     }
 
-    // Multiple groups: render blocks with distinct subheadings!
     let html = '<div class="cards-group-blocks">';
 
-    // Direct cards block (if any exist)
     if (directCards.length > 0) {
       const directReviewCount = directCards.reduce((sum, c) => sum + getCardCount(c), 0);
       const directCountLabel = directReviewCount > directCards.length
-        ? `${directCards.length} flashcards (${directReviewCount} review cards)`
+        ? `${directCards.length} flashcards (${directReviewCount} review items)`
         : `${directCards.length} ${directCards.length === 1 ? 'card' : 'cards'}`;
 
       html += `
         <div class="cards-group-block">
           <div class="cards-subgroup-header">
             <div class="cards-subgroup-title">
-              <span class="tree-type-pill pill-${activeGroup ? (activeGroup.type || 'custom') : 'custom'}">${activeGroup ? (activeGroup.type || 'folder').toUpperCase() : 'FOLDER'}</span>
+              <span class="tree-type-pill pill-${activeGroup ? (activeGroup.type || 'custom') : 'custom'}">${activeGroup ? getGroupLevelLabel(activeGroup.type).toUpperCase() : 'FOLDER'}</span>
               <strong>Direct cards in ${escapeHtml(activeGroup ? activeGroup.name : 'this folder')}</strong>
             </div>
             <div class="cards-subgroup-actions">
@@ -526,20 +638,19 @@ export class TreeView {
       `;
     }
 
-    // Subgroup blocks
     for (const [subgroupId, subCards] of subgroupCardsMap.entries()) {
       const subgroup = groupMap.get(subgroupId);
       const breadcrumbs = this._getSubgroupBreadcrumbs(subgroupId, activeGroup ? activeGroup.id : null, groupMap);
       const subReviewCount = subCards.reduce((sum, c) => sum + getCardCount(c), 0);
       const subCountLabel = subReviewCount > subCards.length
-        ? `${subCards.length} flashcards (${subReviewCount} review cards)`
+        ? `${subCards.length} flashcards (${subReviewCount} review items)`
         : `${subCards.length} ${subCards.length === 1 ? 'card' : 'cards'}`;
 
       html += `
         <div class="cards-group-block">
           <div class="cards-subgroup-header">
             <div class="cards-subgroup-title">
-              <span class="tree-type-pill pill-${subgroup ? (subgroup.type || 'custom') : 'custom'}">${subgroup ? (subgroup.type || 'folder').toUpperCase() : 'FOLDER'}</span>
+              <span class="tree-type-pill pill-${subgroup ? (subgroup.type || 'custom') : 'custom'}">${subgroup ? getGroupLevelLabel(subgroup.type).toUpperCase() : 'DECK'}</span>
               <strong>${escapeHtml(breadcrumbs)}</strong>
             </div>
             <div class="cards-subgroup-actions">
@@ -561,13 +672,100 @@ export class TreeView {
   }
 
   _getSubgroupBreadcrumbs(subgroupId, rootGroupId, groupMap) {
-    const parts = [];
-    let curr = groupMap.get(subgroupId);
-    while (curr && curr.id !== rootGroupId) {
-      parts.unshift(curr.name);
-      curr = curr.parentId ? groupMap.get(curr.parentId) : null;
+    const ancestors = getGroupAncestors(subgroupId, groupMap, rootGroupId);
+    return ancestors.length > 0 ? ancestors.map(a => a.name).join(' › ') : (groupMap.get(subgroupId)?.name || 'Subfolder');
+  }
+
+  _wireCardListEvents() {
+    // Attachment tile & image lightbox preview clicks
+    this.container.querySelectorAll('.card-attachment-tile, .preview-clickable-img').forEach(el => {
+      el.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const url = el.dataset.imgUrl;
+        const name = el.querySelector('.attachment-tile-name')?.textContent || 'Attached Image';
+        if (url) {
+          openImageLightbox(url, name);
+        }
+      });
+    });
+
+    const btnAddCardEmpty = this.container.querySelector('#btn-add-card-empty');
+    if (btnAddCardEmpty) {
+      btnAddCardEmpty.addEventListener('click', () => {
+        window.dispatchEvent(new CustomEvent('open-card-editor', {
+          detail: { defaultGroupId: this.selectedGroupId }
+        }));
+      });
     }
-    return parts.length > 0 ? parts.join(' › ') : (groupMap.get(subgroupId)?.name || 'Subfolder');
+
+    const btnResetFiltersEmpty = this.container.querySelector('#btn-reset-filters-empty');
+    if (btnResetFiltersEmpty) {
+      btnResetFiltersEmpty.addEventListener('click', () => {
+        this.searchQuery = '';
+        this.filterType = 'all';
+        this.filterStatus = 'all';
+        const searchInput = this.container.querySelector('#input-cards-search');
+        const typeSelect = this.container.querySelector('#select-cards-type-filter');
+        const statusSelect = this.container.querySelector('#select-cards-status-filter');
+        if (searchInput) searchInput.value = '';
+        if (typeSelect) typeSelect.value = 'all';
+        if (statusSelect) statusSelect.value = 'all';
+        this._updateFilteredCardsInPlace();
+      });
+    }
+
+    // Jump to subgroup from cards list
+    this.container.querySelectorAll('.btn-open-subgroup').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const id = btn.dataset.groupId;
+        this.selectedGroupId = id;
+        this.expandedGroupIds.add(id);
+        this.render();
+      });
+    });
+
+    // Card item actions
+    this.container.querySelectorAll('.btn-reset-card').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const confirmed = await confirmDialog({
+          title: 'Reset Card Progress',
+          message: 'Reset review progress for this card back to New?',
+          confirmText: 'Reset Card'
+        });
+        if (confirmed) {
+          await storage.resetCardReviewData(btn.dataset.cardId);
+          showToast('Card progress reset to New', 'info');
+          window.dispatchEvent(new CustomEvent('groups-updated'));
+          this.render();
+        }
+      });
+    });
+
+    this.container.querySelectorAll('.btn-edit-card').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const card = await storage.getCard(btn.dataset.cardId);
+        if (card) {
+          window.dispatchEvent(new CustomEvent('open-card-editor', { detail: { card } }));
+        }
+      });
+    });
+
+    this.container.querySelectorAll('.btn-delete-card').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const confirmed = await confirmDialog({
+          title: 'Delete Flashcard',
+          message: 'Are you sure you want to permanently delete this flashcard?',
+          confirmText: 'Delete Card',
+          danger: true
+        });
+        if (confirmed) {
+          await storage.deleteCard(btn.dataset.cardId);
+          showToast('Flashcard deleted', 'info');
+          this.render();
+        }
+      });
+    });
   }
 
   _attachEventListeners(groups) {
@@ -588,18 +786,6 @@ export class TreeView {
       });
     }
 
-    // Attachment tile & image lightbox preview clicks
-    this.container.querySelectorAll('.card-attachment-tile, .preview-clickable-img').forEach(el => {
-      el.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const url = el.dataset.imgUrl;
-        const name = el.querySelector('.attachment-tile-name')?.textContent || 'Attached Image';
-        if (url) {
-          openImageLightbox(url, name);
-        }
-      });
-    });
-
     // Tree node expand/collapse
     this.container.querySelectorAll('[data-toggle-id]').forEach(btn => {
       btn.addEventListener('click', (e) => {
@@ -614,7 +800,7 @@ export class TreeView {
       });
     });
 
-    // Tree node select
+    // Tree node & breadcrumb select
     this.container.querySelectorAll('[data-select-id]').forEach(el => {
       el.addEventListener('click', () => {
         const id = el.dataset.selectId;
@@ -645,14 +831,55 @@ export class TreeView {
 
     // Add card to active group
     const btnAddCard = this.container.querySelector('#btn-add-card-to-group');
-    const btnAddCardEmpty = this.container.querySelector('#btn-add-card-empty');
-    const handleAddCard = () => {
-      window.dispatchEvent(new CustomEvent('open-card-editor', { 
-        detail: { defaultGroupId: this.selectedGroupId } 
-      }));
-    };
-    if (btnAddCard) btnAddCard.addEventListener('click', handleAddCard);
-    if (btnAddCardEmpty) btnAddCardEmpty.addEventListener('click', handleAddCard);
+    if (btnAddCard) {
+      btnAddCard.addEventListener('click', () => {
+        window.dispatchEvent(new CustomEvent('open-card-editor', {
+          detail: { defaultGroupId: this.selectedGroupId }
+        }));
+      });
+    }
+
+    // Search & filter controls
+    const searchInput = this.container.querySelector('#input-cards-search');
+    const typeSelect = this.container.querySelector('#select-cards-type-filter');
+    const statusSelect = this.container.querySelector('#select-cards-status-filter');
+    const btnClearFilters = this.container.querySelector('#btn-clear-card-filters');
+
+    if (searchInput) {
+      searchInput.addEventListener('input', () => {
+        this.searchQuery = searchInput.value;
+        this._updateFilteredCardsInPlace();
+      });
+    }
+
+    if (typeSelect) {
+      typeSelect.addEventListener('change', () => {
+        this.filterType = typeSelect.value;
+        this._updateFilteredCardsInPlace();
+      });
+    }
+
+    if (statusSelect) {
+      statusSelect.addEventListener('change', () => {
+        this.filterStatus = statusSelect.value;
+        this._updateFilteredCardsInPlace();
+      });
+    }
+
+    if (btnClearFilters) {
+      btnClearFilters.addEventListener('click', () => {
+        this.searchQuery = '';
+        this.filterType = 'all';
+        this.filterStatus = 'all';
+        if (searchInput) searchInput.value = '';
+        if (typeSelect) typeSelect.value = 'all';
+        if (statusSelect) statusSelect.value = 'all';
+        this._updateFilteredCardsInPlace();
+      });
+    }
+
+    // Wire card list items
+    this._wireCardListEvents();
 
     // Group study actions
     const btnStudyDaily = this.container.querySelector('#btn-study-group-daily');
@@ -669,21 +896,30 @@ export class TreeView {
       });
     }
 
-    // More dropdown toggle
+    // More dropdown toggle (Fixed click-outside listener attachment)
     const btnMore = this.container.querySelector('#btn-group-more');
     const menuMore = this.container.querySelector('#group-more-menu');
     if (btnMore && menuMore) {
       btnMore.addEventListener('click', (e) => {
         e.stopPropagation();
-        menuMore.classList.toggle('show');
+        const isShowing = menuMore.classList.toggle('show');
+        if (isShowing) {
+          const closeDropdown = (evt) => {
+            if (!menuMore.contains(evt.target) && evt.target !== btnMore) {
+              menuMore.classList.remove('show');
+              document.removeEventListener('click', closeDropdown);
+            }
+          };
+          setTimeout(() => document.addEventListener('click', closeDropdown), 0);
+        }
       });
-      document.addEventListener('click', () => menuMore.classList.remove('show'), { once: true });
     }
 
     // Add subgroup
     const btnAddSubgroup = this.container.querySelector('#btn-add-subgroup');
     if (btnAddSubgroup) {
       btnAddSubgroup.addEventListener('click', () => {
+        menuMore?.classList.remove('show');
         window.dispatchEvent(new CustomEvent('open-group-modal', { detail: { parentId: this.selectedGroupId } }));
       });
     }
@@ -692,6 +928,7 @@ export class TreeView {
     const btnExportGroup = this.container.querySelector('#btn-export-group');
     if (btnExportGroup) {
       btnExportGroup.addEventListener('click', () => {
+        menuMore?.classList.remove('show');
         window.dispatchEvent(new CustomEvent('export-group-request', { detail: { groupId: this.selectedGroupId } }));
       });
     }
@@ -700,6 +937,7 @@ export class TreeView {
     const btnEditGroup = this.container.querySelector('#btn-edit-group');
     if (btnEditGroup) {
       btnEditGroup.addEventListener('click', () => {
+        menuMore?.classList.remove('show');
         window.dispatchEvent(new CustomEvent('edit-group-modal', { detail: { groupId: this.selectedGroupId } }));
       });
     }
@@ -708,10 +946,17 @@ export class TreeView {
     const btnResetGroupProgress = this.container.querySelector('#btn-reset-group-progress');
     if (btnResetGroupProgress) {
       btnResetGroupProgress.addEventListener('click', async () => {
+        menuMore?.classList.remove('show');
         const activeGroup = groups.find(g => g.id === this.selectedGroupId);
         const groupName = activeGroup ? activeGroup.name : 'this folder';
-        if (confirm(`Reset review progress for "${groupName}" and all its subfolders? All cards will return to the review queue as new cards.`)) {
-          await storage.resetReviewData(this.selectedGroupId, true);
+        const confirmed = await confirmDialog({
+          title: 'Reset Review Progress',
+          message: `Reset review progress for "${groupName}" and all its nested decks? All cards will return to the review queue as new cards.`,
+          confirmText: 'Reset Progress'
+        });
+        if (confirmed) {
+          const count = await storage.resetReviewData(this.selectedGroupId, true);
+          showToast(`Reset review progress for ${count} cards`, 'info');
           window.dispatchEvent(new CustomEvent('groups-updated'));
           this.render();
         }
@@ -722,49 +967,10 @@ export class TreeView {
     const btnDeleteGroup = this.container.querySelector('#btn-delete-group');
     if (btnDeleteGroup) {
       btnDeleteGroup.addEventListener('click', () => {
+        menuMore?.classList.remove('show');
         window.dispatchEvent(new CustomEvent('delete-group-request', { detail: { groupId: this.selectedGroupId } }));
       });
     }
-
-    // Jump to subgroup from cards list
-    this.container.querySelectorAll('.btn-open-subgroup').forEach(btn => {
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const id = btn.dataset.groupId;
-        this.selectedGroupId = id;
-        this.expandedGroupIds.add(id);
-        this.render();
-      });
-    });
-
-    // Card item actions
-    this.container.querySelectorAll('.btn-reset-card').forEach(btn => {
-      btn.addEventListener('click', async () => {
-        if (confirm('Reset review progress for this card back to new?')) {
-          await storage.resetCardReviewData(btn.dataset.cardId);
-          window.dispatchEvent(new CustomEvent('groups-updated'));
-          this.render();
-        }
-      });
-    });
-
-    this.container.querySelectorAll('.btn-edit-card').forEach(btn => {
-      btn.addEventListener('click', async () => {
-        const card = await storage.getCard(btn.dataset.cardId);
-        if (card) {
-          window.dispatchEvent(new CustomEvent('open-card-editor', { detail: { card } }));
-        }
-      });
-    });
-
-    this.container.querySelectorAll('.btn-delete-card').forEach(btn => {
-      btn.addEventListener('click', async () => {
-        if (confirm('Are you sure you want to delete this card?')) {
-          await storage.deleteCard(btn.dataset.cardId);
-          this.render();
-        }
-      });
-    });
   }
 
   _attachDragAndDrop(groups) {
@@ -779,16 +985,8 @@ export class TreeView {
     };
 
     const getDescendantIds = (groupId) => {
-      const descendants = new Set([groupId]);
-      const findChildren = (pid) => {
-        for (const g of groups) {
-          if (g.parentId === pid && !descendants.has(g.id)) {
-            descendants.add(g.id);
-            findChildren(g.id);
-          }
-        }
-      };
-      findChildren(groupId);
+      const descendants = getSubgroupIdsSync(groupId, groups);
+      descendants.add(groupId);
       return descendants;
     };
 
@@ -818,7 +1016,6 @@ export class TreeView {
       row.addEventListener('dragover', (e) => {
         if (!this.draggedGroupId) return;
         const targetId = row.dataset.dragId;
-        // Cannot drop into itself or any descendant
         if (!targetId || this.descendantsOfDragged?.has(targetId)) {
           e.dataTransfer.dropEffect = 'none';
           return;
@@ -836,8 +1033,6 @@ export class TreeView {
           pos = 'before';
         } else if (relY > 0.72) {
           pos = 'after';
-        } else {
-          pos = 'inside';
         }
 
         const currentPosClass = `drag-over-${pos}`;
@@ -886,8 +1081,6 @@ export class TreeView {
           pos = 'before';
         } else if (relY > 0.72) {
           pos = 'after';
-        } else {
-          pos = 'inside';
         }
 
         clearDragIndicators();
@@ -929,7 +1122,6 @@ export class TreeView {
 
     const targetGroup = targetId ? allGroups.find(g => g.id === targetId) : null;
 
-    // Group buckets by parentId
     const groupsByParent = new Map();
     for (const g of allGroups) {
       const pid = g.parentId || '__root__';
@@ -937,7 +1129,6 @@ export class TreeView {
       groupsByParent.get(pid).push(g);
     }
 
-    // Ensure initial deterministic order on every bucket
     for (const list of groupsByParent.values()) {
       list.sort((a, b) => {
         const oa = typeof a.order === 'number' ? a.order : 0;
@@ -953,7 +1144,6 @@ export class TreeView {
     const modified = new Set();
 
     if (position === 'root' || (!targetGroup && position === 'root')) {
-      // Re-parent to top-level
       const oldParentKey = draggedGroup.parentId || '__root__';
       const oldSiblings = (groupsByParent.get(oldParentKey) || []).filter(g => g.id !== draggedGroup.id);
       oldSiblings.forEach((g, idx) => {
@@ -972,7 +1162,6 @@ export class TreeView {
         modified.add(g);
       });
     } else if (position === 'inside') {
-      // Move inside targetGroup as a child
       const oldParentKey = draggedGroup.parentId || '__root__';
       const oldSiblings = (groupsByParent.get(oldParentKey) || []).filter(g => g.id !== draggedGroup.id);
       oldSiblings.forEach((g, idx) => {
@@ -1029,18 +1218,10 @@ export class TreeView {
       });
     }
 
-    // Save all modified groups to storage
-    for (const g of modified) {
-      await storage.saveGroup(g);
-    }
+    await storage.saveGroups(Array.from(modified));
 
     this.selectedGroupId = draggedGroup.id;
     this.expandedGroupIds.add(draggedGroup.id);
     await this.render();
   }
-}
-
-function escapeHtml(str) {
-  if (!str) return '';
-  return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }

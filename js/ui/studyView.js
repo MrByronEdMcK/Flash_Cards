@@ -1,23 +1,31 @@
 /**
  * Study View & Review Session Controller
  * Powers Anki-style Daily Spaced Repetition, Endless Practice, and Group Reviews.
+ * Includes Undo Last Rating (Ctrl+Z / Z), Esc to Exit, Keyboard Shortcuts Legend, and Full Image Attachment support across all card types.
  */
 
 import { storage } from '../storage.js';
-import { 
-  processReview, 
-  getRatingPredictions, 
-  isCardDue,
+import {
+  processReview,
+  getRatingPredictions,
   getDailyReviewQueue,
   getEndlessQueue,
   getDateString,
   DEFAULT_SRS_DATA,
-  RATINGS, 
-  CARD_STATES 
+  RATINGS
 } from '../srs.js';
-import { CARD_TYPES, OCCLUSION_MODES, getReviewItemsForCard, renderClozeText, getClozeNumbers } from '../models.js';
+import { CARD_TYPES, getReviewItemsForCard, renderClozeText, getClozeNumbers } from '../models.js';
 import { renderOcclusionStudyViewer } from '../occlusionCanvas.js';
-import { openImageLightbox } from './treeView.js';
+import {
+  escapeHtml,
+  formatCardContent,
+  getCardFrontImages,
+  getCardBackImages,
+  getSubgroupIdsSync,
+  openImageLightbox,
+  confirmDialog,
+  showToast
+} from '../utils.js';
 
 export class StudyView {
   constructor(container, navigateTo) {
@@ -34,44 +42,40 @@ export class StudyView {
     let groupName = 'All Decks';
 
     const settings = await storage.getSettings();
-    const activeFocus = focusedGroupIds !== null ? focusedGroupIds : (settings.focusedGroupIds || []);
+    const groups = await storage.getGroups();
+    const groupMap = new Map(groups.map(g => [g.id, g]));
+
+    const rawFocus = focusedGroupIds !== null ? focusedGroupIds : (settings.focusedGroupIds || []);
+    const activeFocus = Array.isArray(rawFocus) ? rawFocus.filter(id => groupMap.has(id)) : [];
 
     if (options.cards && options.cards.length > 0) {
       allCards = options.cards;
       groupName = options.title || 'Study Session';
     } else if (groupId) {
       allCards = await storage.getCards(groupId, includeSubgroups);
-      const g = await storage.getGroup(groupId);
+      const g = groupMap.get(groupId);
       if (g) groupName = g.name;
-    } else {
-      if (activeFocus && activeFocus.length > 0) {
-        const allowedGroupIds = new Set();
-        for (const gid of activeFocus) {
-          allowedGroupIds.add(gid);
-          const subIds = await storage.getSubgroupIds(gid);
-          subIds.forEach(id => allowedGroupIds.add(id));
-        }
-        allCards = (await storage.getCards()).filter(c => c.groupId && allowedGroupIds.has(c.groupId));
-
-        const groups = await storage.getGroups();
-        const focusedNames = groups.filter(g => activeFocus.includes(g.id)).map(g => g.name);
-        if (focusedNames.length === 1) {
-          groupName = `🎯 Focus: ${focusedNames[0]}`;
-        } else if (focusedNames.length > 1) {
-          groupName = `🎯 Focus (${focusedNames.length} decks)`;
-        }
-      } else if (mode === 'daily') {
-        // Users NEED to put decks in focus to get a daily set
-        allCards = [];
-      } else {
-        allCards = await storage.getCards();
-        groupName = 'All Decks';
+    } else if (activeFocus.length > 0) {
+      const allowedGroupIds = new Set();
+      for (const gid of activeFocus) {
+        allowedGroupIds.add(gid);
+        const subIds = getSubgroupIdsSync(gid, groups);
+        subIds.forEach(id => allowedGroupIds.add(id));
       }
+      allCards = (await storage.getCards()).filter(c => c.groupId && allowedGroupIds.has(c.groupId));
+
+      const focusedNames = groups.filter(g => activeFocus.includes(g.id)).map(g => g.name);
+      if (focusedNames.length === 1) {
+        groupName = `🎯 Focus: ${focusedNames[0]}`;
+      } else if (focusedNames.length > 1) {
+        groupName = `🎯 Focus (${focusedNames.length} decks)`;
+      }
+    } else {
+      // Default to All Decks when no specific focus filter is selected
+      allCards = await storage.getCards();
+      groupName = 'All Decks';
     }
 
-    const isNoFocusDaily = mode === 'daily' && !groupId && (!activeFocus || activeFocus.length === 0);
-
-    // Expand cards into reviewable items (1 per box for guess-one occlusion cards)
     const allReviewItems = allCards.flatMap(c => getReviewItemsForCard(c));
     let sessionCards = [];
     let isCappedOutEndless = false;
@@ -86,7 +90,6 @@ export class StudyView {
       const dailyQueue = getDailyReviewQueue(allReviewItems, settings, reviewLogs, todayStr);
       sessionCards = dailyQueue.sessionCards;
     } else {
-      // Endless practice: uncapped review
       const endlessQueue = getEndlessQueue(allReviewItems, todayStr);
       sessionCards = [...endlessQueue.sessionCards].sort(() => Math.random() - 0.5);
       isCappedOutEndless = endlessQueue.isCappedOut;
@@ -97,14 +100,14 @@ export class StudyView {
       mode,
       groupId,
       groupName,
-      isNoFocusDaily,
       isCappedOutEndless,
       earliestFutureDueDate,
       cards: sessionCards,
       currentIndex: 0,
       isFlipped: false,
       isHintRevealed: false,
-      isReverseQuestion: false, // For reversible cards
+      isReverseQuestion: false,
+      history: [], // Stack for Undo Last Rating
       stats: {
         total: sessionCards.length,
         again: 0,
@@ -115,9 +118,7 @@ export class StudyView {
       }
     };
 
-    if (this.session.isNoFocusDaily) {
-      document.title = 'Daily Review | StudyCards';
-    } else if (this.session.isCappedOutEndless) {
+    if (this.session.isCappedOutEndless) {
       document.title = 'Endless Practice | StudyCards';
     } else {
       const cleanName = (this.session.groupName || '').replace('🎯 Focus: ', '').replace(/^[^\w\s]+/, '').trim();
@@ -145,14 +146,30 @@ export class StudyView {
       this.keyListener = null;
     }
     this.keyListener = (e) => {
-      // Don't capture keys if an input is focused or modal is open
-      if (['INPUT', 'TEXTAREA'].includes(e.target.tagName)) return;
-      if (document.querySelector('.modal-backdrop:not(.hidden)')) return;
+      if (['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
+      if (document.querySelector('.modal-backdrop:not(.hidden), .image-lightbox-modal:not(.hidden)')) return;
+
+      // Esc exits study session back to Dashboard
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        this.destroy();
+        this.navigateTo('dashboard');
+        return;
+      }
+
+      // Undo last rating shortcut (Z or Ctrl+Z / Cmd+Z)
+      if (e.key.toLowerCase() === 'z' && (!e.altKey && !e.shiftKey)) {
+        if (this.session && this.session.history && this.session.history.length > 0) {
+          e.preventDefault();
+          this._undoLastRating();
+          return;
+        }
+      }
 
       if (!this.session || this.session.currentIndex >= this.session.cards.length) return;
 
       // Edit card mid-review shortcut (E)
-      if (e.key.toLowerCase() === 'e') {
+      if (e.key.toLowerCase() === 'e' && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
         this._openCardEditorForCurrentCard();
         return;
@@ -178,7 +195,6 @@ export class StudyView {
     const currentCard = this.session.cards[this.session.currentIndex];
 
     if (currentCard.type === CARD_TYPES.IMAGE_OCCLUSION) {
-      // In-place reveal: NO 3D flip animation! Reveal occluded region directly in the diagram
       const targetIndex = this.session.targetOcclusionIndex || 0;
       const mode = currentCard.occlusionMode || 'hide_all_guess_one';
 
@@ -194,7 +210,6 @@ export class StudyView {
         }
       });
 
-      // Update card header prompts
       const headerPrompt = this.container.querySelector('.card-face-front .card-flip-prompt');
       if (headerPrompt) {
         headerPrompt.textContent = 'Rate your recall';
@@ -204,13 +219,11 @@ export class StudyView {
         typeIndicator.textContent = 'ANSWER';
       }
 
-      // If card has back extra notes, reveal them
       const backNotes = this.container.querySelector('.card-face-front .occlusion-extra-notes');
       if (backNotes) {
         backNotes.classList.remove('hidden');
       }
     } else {
-      // Standard cards: 3D flip animation
       const cardWrapper = this.container.querySelector('.study-card-perspective');
       if (cardWrapper) {
         cardWrapper.classList.add('flipped');
@@ -236,18 +249,17 @@ export class StudyView {
     const currentIndex = this.session.currentIndex;
     const total = this.session.cards.length;
     const progressPercent = Math.round((currentIndex / total) * 100);
+    const canUndo = this.session.history && this.session.history.length > 0;
 
     this.session.isFlipped = false;
     this.session.isHintRevealed = false;
 
-    // Reversible card: test forward or reverse based on review item
     if (currentCard.type === CARD_TYPES.REVERSIBLE) {
       this.session.isReverseQuestion = currentCard.isReverse === true;
     } else {
       this.session.isReverseQuestion = false;
     }
 
-    // Set target occlusion index and cloze number for this card item
     this.session.targetOcclusionIndex = currentCard.targetOcclusionIndex !== undefined
       ? currentCard.targetOcclusionIndex
       : 0;
@@ -259,12 +271,15 @@ export class StudyView {
       <div class="study-arena animate-fade-in">
         <!-- Top Session Header -->
         <header class="study-session-header">
-          <div style="display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
-            <button class="btn btn-ghost btn-sm" id="btn-exit-study">
-              &larr; Exit Session
+          <div style="display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap;">
+            <button class="btn btn-ghost btn-sm" id="btn-exit-study" title="Exit study session (Esc)">
+              &larr; Exit
+            </button>
+            <button type="button" class="btn btn-outline btn-sm" id="btn-undo-rating" ${canUndo ? '' : 'disabled'} title="Undo last card rating (Hotkey: Z)">
+              ↩️ Undo
             </button>
             <button type="button" class="btn btn-outline btn-sm btn-edit-current-card" id="btn-edit-current-card" title="Edit or delete this card (Hotkey: E)">
-              ✏️ Edit Card
+              ✏️ Edit
             </button>
           </div>
 
@@ -295,7 +310,7 @@ export class StudyView {
                   <div style="display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
                     <span class="card-type-indicator">${(currentCard.type || 'basic').replace('_', ' ').toUpperCase()}</span>
                     ${currentCard.srs && currentCard.srs.consecutiveGoods === 1 ? `
-                      <span class="badge badge-step-learning" title="Rated Good once. Needs 1 more Good rating in a row to graduate to tomorrow!">⭐ 1 of 2 Good</span>
+                      <span class="badge badge-step-learning" title="Rated Good once. Needs 1 more Good rating in a row to graduate to tomorrow!">⭐ Step 1 of 2</span>
                     ` : ''}
                     <button type="button" class="btn-card-quick-edit" title="Edit or delete this card (Hotkey: E)">✏️ Edit</button>
                   </div>
@@ -321,7 +336,7 @@ export class StudyView {
                     <div style="display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
                       <span class="card-type-indicator">ANSWER</span>
                       ${currentCard.srs && currentCard.srs.consecutiveGoods === 1 ? `
-                        <span class="badge badge-step-learning" title="Needs 1 more Good rating in a row to graduate!">⭐ 1 of 2 Good</span>
+                        <span class="badge badge-step-learning" title="Needs 1 more Good rating in a row to graduate!">⭐ Step 1 of 2</span>
                       ` : ''}
                       <button type="button" class="btn-card-quick-edit" title="Edit or delete this card (Hotkey: E)">✏️ Edit</button>
                     </div>
@@ -345,6 +360,19 @@ export class StudyView {
             </button>
           `}
         </footer>
+
+        <!-- Subtle Keyboard Shortcuts Legend -->
+        <div class="study-shortcuts-legend" aria-hidden="true">
+          <span><kbd>Space</kbd> Flip</span>
+          <span>•</span>
+          <span><kbd>1</kbd>–<kbd>4</kbd> Rate</span>
+          <span>•</span>
+          <span><kbd>E</kbd> Edit</span>
+          <span>•</span>
+          <span><kbd>Z</kbd> Undo</span>
+          <span>•</span>
+          <span><kbd>Esc</kbd> Exit</span>
+        </div>
       </div>
     `;
 
@@ -355,6 +383,11 @@ export class StudyView {
         this.destroy();
         this.navigateTo('dashboard');
       });
+    }
+
+    const btnUndo = this.container.querySelector('#btn-undo-rating');
+    if (btnUndo) {
+      btnUndo.addEventListener('click', () => this._undoLastRating());
     }
 
     const btnEditHeader = this.container.querySelector('#btn-edit-current-card');
@@ -372,7 +405,7 @@ export class StudyView {
     const cardPerspective = this.container.querySelector('.study-card-perspective');
     if (cardPerspective) {
       cardPerspective.addEventListener('click', (e) => {
-        if (e.target.closest('#btn-toggle-hint') || e.target.closest('.btn-card-quick-edit')) return;
+        if (e.target.closest('#btn-toggle-hint') || e.target.closest('.btn-card-quick-edit') || e.target.closest('.preview-zoomable')) return;
         if (!this.session.isFlipped) {
           this._flipCard();
         }
@@ -394,7 +427,6 @@ export class StudyView {
       });
     }
 
-    // Image click to zoom / lightbox
     this.container.querySelectorAll('.preview-zoomable, .study-image-media').forEach(imgEl => {
       imgEl.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -408,16 +440,31 @@ export class StudyView {
     }
   }
 
+  _renderImagesBlock(images, isThumb = false) {
+    if (!images || images.length === 0) return '';
+    return `
+      <div class="study-images-group">
+        ${images.map(img => `
+          <div class="study-image-wrap">
+            <img src="${img.url}" alt="${escapeHtml(img.name || 'Card Image')}" class="study-image-media ${isThumb ? 'study-image-thumb' : ''} preview-zoomable" data-img-url="${img.url}" title="Click to zoom full size"/>
+          </div>
+        `).join('')}
+      </div>
+    `;
+  }
+
   _renderCardFrontContent(card) {
     if (card.type === CARD_TYPES.CLOZE) {
       const targetClozeNum = card.targetClozeNum !== undefined ? card.targetClozeNum : (this.session.targetClozeNum || 1);
       const clozeNums = getClozeNumbers(card.clozeText || card.front);
       const totalClozes = clozeNums.length;
+      const frontImgs = getCardFrontImages(card);
 
       const masked = renderClozeText(card.clozeText || card.front, false, targetClozeNum);
       return `
         <div class="cloze-prompt-box">
           <p class="study-text cloze-text">${masked}</p>
+          ${this._renderImagesBlock(frontImgs)}
           <p class="study-hint-note" style="margin-top: 1.25rem;">
             Recall the missing term in [ ... ]
             ${(totalClozes > 1) ? `
@@ -459,46 +506,22 @@ export class StudyView {
       `;
     }
 
-    if (card.type === CARD_TYPES.IMAGE) {
-      const frontImgs = getCardFrontImages(card);
-      return `
-        <div class="image-card-prompt">
-          ${card.front ? `<h3 class="study-heading">${formatCardContent(card.front)}</h3>` : ''}
-          ${frontImgs.length > 0 ? `
-            <div class="study-images-group">
-              ${frontImgs.map(img => `
-                <div class="study-image-wrap">
-                  <img src="${img.url}" alt="${escapeHtml(img.name || 'Question Image')}" class="study-image-media preview-zoomable" data-img-url="${img.url}" title="Click to view full size"/>
-                </div>
-              `).join('')}
-            </div>
-          ` : ''}
-        </div>
-      `;
-    }
-
     if (card.type === CARD_TYPES.REVERSIBLE && this.session.isReverseQuestion) {
+      const revFrontImgs = getCardBackImages(card);
       return `
         <div class="text-card-prompt">
           <span class="reverse-badge">Reversed Prompt</span>
-          <p class="study-text">${formatCardContent(card.back)}</p>
+          ${card.back ? `<p class="study-text">${formatCardContent(card.back)}</p>` : ''}
+          ${this._renderImagesBlock(revFrontImgs)}
         </div>
       `;
     }
 
-    const defaultFrontImgs = getCardFrontImages(card);
+    const frontImgs = getCardFrontImages(card);
     return `
       <div class="text-card-prompt">
-        <p class="study-text">${formatCardContent(card.front)}</p>
-        ${defaultFrontImgs.length > 0 ? `
-          <div class="study-images-group">
-            ${defaultFrontImgs.map(img => `
-              <div class="study-image-wrap">
-                <img src="${img.url}" alt="${escapeHtml(img.name || 'Question Image')}" class="study-image-media preview-zoomable" data-img-url="${img.url}" title="Click to view full size"/>
-              </div>
-            `).join('')}
-          </div>
-        ` : ''}
+        ${card.front ? `<p class="study-text">${formatCardContent(card.front)}</p>` : ''}
+        ${this._renderImagesBlock(frontImgs)}
       </div>
     `;
   }
@@ -507,9 +530,11 @@ export class StudyView {
     if (card.type === CARD_TYPES.CLOZE) {
       const targetClozeNum = card.targetClozeNum !== undefined ? card.targetClozeNum : (this.session.targetClozeNum || 1);
       const revealed = renderClozeText(card.clozeText || card.front, true, targetClozeNum);
+      const backImgs = getCardBackImages(card);
       return `
         <div class="cloze-answer-box">
           <p class="study-text cloze-text">${revealed}</p>
+          ${this._renderImagesBlock(backImgs, true)}
           ${card.back && card.back !== '[Cloze Deletion]' ? `<div class="cloze-extra-notes">${formatCardContent(card.back)}</div>` : ''}
         </div>
       `;
@@ -526,45 +551,21 @@ export class StudyView {
       `;
     }
 
-    if (card.type === CARD_TYPES.IMAGE) {
-      const backImgs = getCardBackImages(card);
-      return `
-        <div class="image-card-answer">
-          ${backImgs.length > 0 ? `
-            <div class="study-images-group">
-              ${backImgs.map(img => `
-                <div class="study-image-wrap">
-                  <img src="${img.url}" alt="${escapeHtml(img.name || 'Answer Image')}" class="study-image-media study-image-thumb preview-zoomable" data-img-url="${img.url}" title="Click to view full size"/>
-                </div>
-              `).join('')}
-            </div>
-          ` : ''}
-          ${card.back ? `<div class="answer-text-highlight">${formatCardContent(card.back)}</div>` : ''}
-        </div>
-      `;
-    }
-
     if (card.type === CARD_TYPES.REVERSIBLE && this.session.isReverseQuestion) {
+      const revBackImgs = getCardFrontImages(card);
       return `
         <div class="text-card-answer">
-          <div class="answer-text-highlight">${formatCardContent(card.front)}</div>
+          ${card.front ? `<div class="answer-text-highlight">${formatCardContent(card.front)}</div>` : ''}
+          ${this._renderImagesBlock(revBackImgs, true)}
         </div>
       `;
     }
 
-    const defaultBackImgs = getCardBackImages(card);
+    const backImgs = getCardBackImages(card);
     return `
       <div class="text-card-answer">
-        <div class="answer-text-highlight">${formatCardContent(card.back)}</div>
-        ${defaultBackImgs.length > 0 ? `
-          <div class="study-images-group">
-            ${defaultBackImgs.map(img => `
-              <div class="study-image-wrap">
-                <img src="${img.url}" alt="${escapeHtml(img.name || 'Answer Image')}" class="study-image-media study-image-thumb preview-zoomable" data-img-url="${img.url}" title="Click to view full size"/>
-              </div>
-            `).join('')}
-          </div>
-        ` : ''}
+        ${card.back ? `<div class="answer-text-highlight">${formatCardContent(card.back)}</div>` : ''}
+        ${this._renderImagesBlock(backImgs, true)}
       </div>
     `;
   }
@@ -616,18 +617,19 @@ export class StudyView {
     const oldSrs = { ...currentItem.srs };
     const newSrs = processReview(currentItem.srs, rating);
 
-    // Save updated SRS on this review item
-    currentItem.srs = newSrs;
-
-    // Save updated SRS on parent card in storage
     const parentId = currentItem.parentCard ? currentItem.parentCard.id : currentItem.id;
     const parentCard = (await storage.getCard(parentId)) || currentItem.parentCard || currentItem;
+
+    // Capture snapshot before mutation for Undo support
+    const parentCardSnapshot = JSON.parse(JSON.stringify(parentCard));
+    const itemSrsSnapshot = JSON.parse(JSON.stringify(currentItem.srs));
+
+    currentItem.srs = newSrs;
 
     if (currentItem.targetBoxId) {
       parentCard.boxSrs = parentCard.boxSrs || {};
       parentCard.boxSrs[currentItem.targetBoxId] = newSrs;
 
-      // Update parentCard.srs with state and earliest dueDate among all its boxes
       const allDueDates = Object.values(parentCard.boxSrs).map(s => s.dueDate).filter(Boolean);
       if (allDueDates.length > 0) {
         allDueDates.sort();
@@ -638,11 +640,10 @@ export class StudyView {
           dueDate: allDueDates[0]
         };
       }
-    } else if (currentItem.targetClozeNum !== undefined) {
+    } else if (currentItem.targetClozeNum !== undefined && parentCard.type === CARD_TYPES.CLOZE) {
       parentCard.clozeSrs = parentCard.clozeSrs || {};
       parentCard.clozeSrs[`c${currentItem.targetClozeNum}`] = newSrs;
 
-      // Update parentCard.srs with state and earliest dueDate among all its clozes
       const allDueDates = Object.values(parentCard.clozeSrs).map(s => s.dueDate).filter(Boolean);
       if (allDueDates.length > 0) {
         allDueDates.sort();
@@ -673,9 +674,8 @@ export class StudyView {
     }
 
     await storage.saveCard(parentCard);
-    await storage.logReview(parentCard.id, rating, oldSrs, newSrs, currentItem.reviewItemId || currentItem.id);
+    const log = await storage.logReview(parentCard.id, rating, oldSrs, newSrs, currentItem.reviewItemId || currentItem.id);
 
-    // Track stats
     if (rating === RATINGS.AGAIN) {
       this.session.stats.again++;
     } else if (rating === RATINGS.HARD) {
@@ -686,46 +686,57 @@ export class StudyView {
       this.session.stats.easy++;
     }
 
-    // Re-queue card if not yet rescheduled into the future:
-    // (e.g. On first review, cards need 2 good ratings in a row before graduating/rescheduling, or if rated Again/Hard)
-    if (newSrs.interval === 0) {
+    const wasRequeued = newSrs.interval === 0;
+    if (wasRequeued) {
       this.session.cards.push(currentItem);
     }
+
+    this.session.history.push({
+      cardIndex: this.session.currentIndex,
+      rating,
+      wasRequeued,
+      parentCardSnapshot,
+      itemSrsSnapshot,
+      logId: log ? log.id : null
+    });
 
     this.session.currentIndex++;
     this._renderCurrentCard();
   }
 
-  _renderCompletion() {
-    this.destroy();
-    document.title = 'Session Complete | StudyCards';
+  async _undoLastRating() {
+    if (!this.session || !this.session.history || this.session.history.length === 0) return;
 
-    // 1. No Focus Set (Daily Mode)
-    if (this.session && this.session.isNoFocusDaily) {
-      this.container.innerHTML = `
-        <div class="completion-screen animate-scale-up">
-          <div class="completion-card">
-            <div class="completion-badge-icon">🎯</div>
-            <h2 class="completion-title">No Decks in Focus</h2>
-            <p class="completion-subtitle">
-              You need to put decks in focus to generate a daily review set. Select which Classes, Units, or Lessons to focus on from your dashboard.
-            </p>
-            <div class="completion-actions" style="justify-content: center;">
-              <button class="btn btn-primary btn-lg" id="btn-comp-dashboard">
-                Return to Dashboard &amp; Set Focus
-              </button>
-            </div>
-          </div>
-        </div>
-      `;
-      const btnDash = this.container.querySelector('#btn-comp-dashboard');
-      if (btnDash) {
-        btnDash.addEventListener('click', () => this.navigateTo('dashboard'));
-      }
-      return;
+    const last = this.session.history.pop();
+
+    if (last.wasRequeued) {
+      this.session.cards.pop();
     }
 
-    // 2. Endless Capped Out (All cards scheduled for a future date)
+    if (last.rating === RATINGS.AGAIN) this.session.stats.again = Math.max(0, this.session.stats.again - 1);
+    else if (last.rating === RATINGS.HARD) this.session.stats.hard = Math.max(0, this.session.stats.hard - 1);
+    else if (last.rating === RATINGS.GOOD) this.session.stats.good = Math.max(0, this.session.stats.good - 1);
+    else if (last.rating === RATINGS.EASY) this.session.stats.easy = Math.max(0, this.session.stats.easy - 1);
+
+    this.session.currentIndex = last.cardIndex;
+    const restoredItem = this.session.cards[last.cardIndex];
+    if (restoredItem) {
+      restoredItem.srs = last.itemSrsSnapshot;
+    }
+
+    await storage.undoReview(last.parentCardSnapshot, last.logId);
+
+    this._renderCurrentCard();
+    showToast('↩️ Undid last rating', 'info');
+  }
+
+  _renderCompletion() {
+    document.body.classList.remove('study-mode-active');
+    document.title = 'Session Complete | StudyCards';
+
+    const canUndo = this.session && this.session.history && this.session.history.length > 0;
+
+    // 1. Endless Capped Out (All cards scheduled for a future date)
     if (this.session && this.session.mode === 'endless' && (this.session.isCappedOutEndless || this.session.cards.length === 0)) {
       this.container.innerHTML = `
         <div class="completion-screen animate-scale-up">
@@ -737,7 +748,7 @@ export class StudyView {
               ${this.session.earliestFutureDueDate ? `<br><span style="display:inline-block; margin-top:8px; font-weight:600; color:var(--primary);">Earliest review scheduled for: ${this.session.earliestFutureDueDate}</span>` : ''}
             </p>
             <p style="color: var(--text-muted); font-size: 0.9rem; margin-top: 0.5rem;">
-              To review all these cards again right now, you can reset their review progress in Folders &amp; Decks or reset below.
+              To review all these cards again right now, you can reset their review progress below.
             </p>
             <div class="completion-actions" style="margin-top: 1.5rem; display: flex; flex-wrap: wrap; gap: 0.75rem; justify-content: center;">
               <button class="btn btn-warning btn-lg" id="btn-comp-reset-progress">
@@ -758,7 +769,7 @@ export class StudyView {
       return;
     }
 
-    // 3. Daily Completed with 0 Cards Initially Due
+    // 2. Daily Completed with 0 Cards Initially Due
     if (this.session && this.session.mode === 'daily' && this.session.stats.total === 0) {
       this.container.innerHTML = `
         <div class="completion-screen animate-scale-up">
@@ -784,12 +795,12 @@ export class StudyView {
       return;
     }
 
-    // 4. Session Just Finished With Reviews
+    // 3. Session Just Finished With Reviews
     const stats = this.session.stats;
     const durationMins = Math.max(1, Math.round((Date.now() - stats.startTime) / 60000));
     const totalAnswers = stats.again + stats.hard + stats.good + stats.easy;
-    const accuracy = totalAnswers > 0 
-      ? Math.round(((stats.good + stats.easy) / totalAnswers) * 100) 
+    const accuracy = totalAnswers > 0
+      ? Math.round(((stats.good + stats.easy) / totalAnswers) * 100)
       : 100;
 
     const isDaily = this.session.mode === 'daily';
@@ -839,6 +850,11 @@ export class StudyView {
                 🔄 Reset &amp; Practice Again
               </button>
             `}
+            ${canUndo ? `
+              <button class="btn btn-ghost btn-sm" id="btn-comp-undo" title="Undo last card rating (Hotkey: Z)">
+                ↩️ Undo Last Rating
+              </button>
+            ` : ''}
           </div>
         </div>
       </div>
@@ -851,12 +867,18 @@ export class StudyView {
   _wireCompletionNavigation() {
     const btnDash = this.container.querySelector('#btn-comp-dashboard');
     if (btnDash) {
-      btnDash.addEventListener('click', () => this.navigateTo('dashboard'));
+      btnDash.addEventListener('click', () => {
+        this.destroy();
+        this.navigateTo('dashboard');
+      });
     }
 
     const btnDecks = this.container.querySelector('#btn-comp-decks');
     if (btnDecks) {
-      btnDecks.addEventListener('click', () => this.navigateTo('decks'));
+      btnDecks.addEventListener('click', () => {
+        this.destroy();
+        this.navigateTo('decks');
+      });
     }
 
     const btnEndless = this.container.querySelector('#btn-comp-endless');
@@ -866,10 +888,20 @@ export class StudyView {
       });
     }
 
+    const btnCompUndo = this.container.querySelector('#btn-comp-undo');
+    if (btnCompUndo) {
+      btnCompUndo.addEventListener('click', () => this._undoLastRating());
+    }
+
     const btnReset = this.container.querySelector('#btn-comp-reset-progress');
     if (btnReset) {
       btnReset.addEventListener('click', async () => {
-        if (confirm(`Reset review progress for "${this.session.groupName}"? All cards will be returned to the review queues as new cards.`)) {
+        const confirmed = await confirmDialog({
+          title: 'Reset Review Progress',
+          message: `Reset review progress for "${this.session.groupName}"? All cards will return to the review queue as new cards.`,
+          confirmText: 'Reset & Study Again'
+        });
+        if (confirmed) {
           if (this.session.groupId) {
             await storage.resetReviewData(this.session.groupId, true);
           } else {
@@ -975,7 +1007,7 @@ export class StudyView {
           }
         }
         this._renderCurrentCard();
-        this._showToast('Card updated! Resumed review.');
+        showToast('Card updated! Resumed review.', 'success');
       }
     };
 
@@ -994,7 +1026,7 @@ export class StudyView {
         }
         this.session.isFlipped = false;
         this._renderCurrentCard();
-        this._showToast('Card deleted. Resumed review.');
+        showToast('Card deleted. Resumed review.', 'info');
       }
     };
 
@@ -1012,66 +1044,4 @@ export class StudyView {
       this._onCardDeleted = null;
     }
   }
-
-  _showToast(msg) {
-    let toast = document.getElementById('study-toast');
-    if (!toast) {
-      toast = document.createElement('div');
-      toast.id = 'study-toast';
-      toast.className = 'study-toast';
-      document.body.appendChild(toast);
-    }
-    toast.textContent = msg;
-    toast.classList.remove('hidden', 'fade-out');
-    toast.classList.add('show');
-    clearTimeout(this._toastTimer);
-    this._toastTimer = setTimeout(() => {
-      toast.classList.add('fade-out');
-      setTimeout(() => toast.classList.add('hidden'), 350);
-    }, 2400);
-  }
-}
-
-function getCardFrontImages(card) {
-  if (!card) return [];
-  if (Array.isArray(card.images) && card.images.length > 0) {
-    return card.images.filter(img => img.side === 'front');
-  }
-  if (card.imageUrl && card.imageSide === 'front') {
-    return [{ id: 'img_primary', url: card.imageUrl, name: 'Question Image', side: 'front' }];
-  }
-  if (card.type === CARD_TYPES.IMAGE && card.imageUrl && !card.imageSide) {
-    return [{ id: 'img_primary', url: card.imageUrl, name: 'Question Image', side: 'front' }];
-  }
-  return [];
-}
-
-function getCardBackImages(card) {
-  if (!card) return [];
-  if (Array.isArray(card.images) && card.images.length > 0) {
-    return card.images.filter(img => img.side !== 'front');
-  }
-  if (card.imageUrl && card.imageSide === 'back') {
-    return [{ id: 'img_primary', url: card.imageUrl, name: 'Answer Image', side: 'back' }];
-  }
-  return [];
-}
-
-function formatCardContent(str) {
-  if (!str) return '';
-  // Strip raw <img> tags from content text so clean text is displayed
-  const cleaned = str.replace(/<img\b[^>]*>/gi, '').trim();
-  if (/<(b|i|u|strong|em|code|br|p|mark|span|ul|ol|li)\b/i.test(cleaned)) {
-    return cleaned
-      .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
-      .replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, '')
-      .replace(/on\w+\s*=\s*["'][^"']*["']/gi, '')
-      .replace(/javascript:/gi, '');
-  }
-  return escapeHtml(cleaned);
-}
-
-function escapeHtml(str) {
-  if (!str) return '';
-  return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }

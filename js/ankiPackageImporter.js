@@ -1,20 +1,17 @@
 /**
  * StudyCards Native In-Browser Anki Package (.apkg) Importer
- * 
+ *
  * 100% Client-Side WebAssembly & pure JavaScript:
  * - Unpacks .apkg ZIP archive using JSZip
  * - Decompresses modern collection.anki21b via fzstd
  * - Queries Anki database using WebAssembly sql.js
  * - Extracts images and embeds them as base64 data URIs
- * - Converts Anki Image Occlusion Enhanced cards with SVG masks to native StudyCards IO cards
- * - Converts Anki Cloze deletion syntax and HTML tags to native StudyCards Cloze cards
- * 
- * Runs 100% offline, on GitHub Pages, Chromebooks, Mac, and Windows with zero server dependencies.
+ * - Converts both Anki Image Occlusion Enhanced (SVG masks) and Anki 23.10+ native Image Occlusion cards
+ * - Converts Anki Cloze deletion syntax, Reversible cards, and Basic cards
  */
 
-import { decodeHtmlEntities, convertAnkiHtmlCloze } from './importers.js';
+import { decodeHtmlEntities, convertAnkiHtmlCloze, cleanHtml } from './importers.js';
 
-// MIME types lookup
 function getMimeType(filename) {
   const ext = (filename || '').toLowerCase().split('.').pop();
   switch (ext) {
@@ -34,7 +31,6 @@ function getMimeType(filename) {
   }
 }
 
-// Convert Uint8Array to base64 safely in chunks
 function uint8ToBase64(bytes) {
   let binary = '';
   const len = bytes.length;
@@ -46,7 +42,6 @@ function uint8ToBase64(bytes) {
   return btoa(binary);
 }
 
-// Protobuf varint decoder
 function decodeVarint(bytes, pos) {
   let res = 0;
   let shift = 0;
@@ -59,7 +54,6 @@ function decodeVarint(bytes, pos) {
   return [res, pos];
 }
 
-// Protobuf media map parser for modern Anki packages
 function parseProtobufMediaMap(rawBytes) {
   let pos = 0;
   const fileMap = {};
@@ -101,30 +95,6 @@ function parseProtobufMediaMap(rawBytes) {
   return fileMap;
 }
 
-// Clean HTML formatting while preserving safe elements
-function cleanHtml(text) {
-  if (!text) return '';
-  let str = decodeHtmlEntities(text);
-  str = str.replace(/\u00a0/g, ' ');
-  // Strip scripts and styles
-  str = str.replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '');
-  str = str.replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, '');
-  // Line breaks
-  str = str.replace(/<br\s*\/?>/gi, '\n');
-  str = str.replace(/<\/div>/gi, '\n');
-  str = str.replace(/<div>/gi, '');
-  str = str.replace(/<\/p>/gi, '\n\n');
-  str = str.replace(/<p>/gi, '');
-  // Spans and wrappers
-  str = str.replace(/<span\b[^>]*>/gi, '');
-  str = str.replace(/<\/span>/gi, '');
-  str = str.replace(/<div\s+id=["']io-(?:header|wrapper|overlay|original|footer)["'][^>]*>/gi, '');
-  // Whitespace cleanup
-  str = str.replace(/[ \t]+/g, ' ');
-  str = str.replace(/\n{3,}/g, '\n\n');
-  return str.trim();
-}
-
 // Parse SVG mask <rect> elements into percentages (0 - 100)
 function parseSvgOcclusionBoxes(svgText) {
   try {
@@ -161,7 +131,7 @@ function parseSvgOcclusionBoxes(svgText) {
       const boxH = Math.round((rh / svgHeight) * 10000) / 100;
 
       if (boxW > 0 && boxH > 0) {
-        boxes.append || boxes.push({
+        boxes.push({
           id: rid,
           x: Math.max(0, Math.min(100, boxX)),
           y: Math.max(0, Math.min(100, boxY)),
@@ -178,7 +148,49 @@ function parseSvgOcclusionBoxes(svgText) {
   }
 }
 
-// Dynamic script loader with cache
+/**
+ * Parse Anki 23.10+ native built-in Image Occlusion cloze syntax:
+ * e.g. {{c1::image-occlusion:rect:left=0.1234:top=0.2345:width=0.3456:height=0.1111:oi=1}}
+ */
+function parseNativeAnkiOcclusionBoxes(occlusionFieldText) {
+  if (!occlusionFieldText) return [];
+  const boxes = [];
+  const regex = /\{\{c(\d+)::image-occlusion:rect:([^}]+)\}\}/gi;
+  let match;
+  let idx = 0;
+  while ((match = regex.exec(occlusionFieldText)) !== null) {
+    idx++;
+    const paramsStr = match[2];
+    const params = {};
+    for (const pair of paramsStr.split(':')) {
+      const [k, v] = pair.split('=');
+      if (k && v !== undefined) {
+        params[k.trim().toLowerCase()] = parseFloat(v);
+      }
+    }
+    if (
+      typeof params.left === 'number' &&
+      typeof params.top === 'number' &&
+      typeof params.width === 'number' &&
+      typeof params.height === 'number'
+    ) {
+      const boxX = Math.round(params.left * 10000) / 100;
+      const boxY = Math.round(params.top * 10000) / 100;
+      const boxW = Math.round(params.width * 10000) / 100;
+      const boxH = Math.round(params.height * 10000) / 100;
+      boxes.push({
+        id: `box_${idx}`,
+        x: Math.max(0, Math.min(100, boxX)),
+        y: Math.max(0, Math.min(100, boxY)),
+        width: Math.max(0.5, Math.min(100, boxW)),
+        height: Math.max(0.5, Math.min(100, boxH)),
+        label: ''
+      });
+    }
+  }
+  return boxes;
+}
+
 function loadScript(src) {
   return new Promise((resolve, reject) => {
     const existing = document.querySelector(`script[src="${src}"]`);
@@ -189,12 +201,11 @@ function loadScript(src) {
     const s = document.createElement('script');
     s.src = src;
     s.onload = () => resolve();
-    s.onerror = (e) => reject(new Error(`Failed to load script ${src}`));
+    s.onerror = () => reject(new Error(`Failed to load script ${src}`));
     document.head.appendChild(s);
   });
 }
 
-// Ensure required client-side libraries are ready
 export async function ensureAnkiLibraries() {
   const promises = [];
   if (typeof window.JSZip === 'undefined') {
@@ -211,11 +222,6 @@ export async function ensureAnkiLibraries() {
 
 /**
  * Main Native In-Browser .apkg Importer
- * Converts an uploaded Anki package File or ArrayBuffer into StudyCards native JSON
- * 
- * @param {File|Blob|ArrayBuffer} fileInput
- * @param {Function} [onProgress] Callback (message, percent)
- * @returns {Promise<{groups: Array, cards: Array, summary: Object}>}
  */
 export async function parseAnkiPackageNative(fileInput, onProgress = null) {
   onProgress?.('Loading package decompression libraries...', 5);
@@ -256,7 +262,6 @@ export async function parseAnkiPackageNative(fileInput, onProgress = null) {
   const mediaFile = zip.file('media');
   if (mediaFile) {
     let rawMedia = await mediaFile.async('uint8array');
-    // Check if zstd compressed (magic bytes: 0x28 0xB5 0x2F 0xFD)
     if (rawMedia.length >= 4 && rawMedia[0] === 0x28 && rawMedia[1] === 0xb5 && rawMedia[2] === 0x2f && rawMedia[3] === 0xfd) {
       rawMedia = window.fzstd.decompress(rawMedia);
     }
@@ -264,19 +269,16 @@ export async function parseAnkiPackageNative(fileInput, onProgress = null) {
     const textMedia = decoder.decode(rawMedia);
     try {
       const parsedJson = JSON.parse(textMedia);
-      // Legacy format maps { "0": "file.png" } -> invert to { "file.png": "0" }
       for (const [k, v] of Object.entries(parsedJson)) {
         mediaMap[v] = k;
       }
     } catch {
-      // Protobuf media format in Anki 2.1.50+
       mediaMap = parseProtobufMediaMap(rawMedia);
     }
   }
 
-  // Helper to extract media entry as bytes
   async function getMediaBytes(filename) {
-    let entryName = mediaMap[filename];
+    const entryName = mediaMap[filename];
     let zipEntry = entryName ? zip.file(entryName) : null;
     if (!zipEntry) {
       zipEntry = zip.file(filename);
@@ -290,7 +292,6 @@ export async function parseAnkiPackageNative(fileInput, onProgress = null) {
     return bytes;
   }
 
-  // Cache for generated Data URIs
   const dataUriCache = new Map();
   async function getMediaDataUri(filename) {
     if (!filename) return '';
@@ -308,20 +309,6 @@ export async function parseAnkiPackageNative(fileInput, onProgress = null) {
     return uri;
   }
 
-  async function replaceImgTagsWithDataUri(htmlText) {
-    if (!htmlText || !htmlText.includes('<img')) return htmlText;
-    const matches = Array.from(htmlText.matchAll(/<img\s+[^>]*?src=["']([^"']+)["']/gi));
-    let result = htmlText;
-    for (const m of matches) {
-      const fn = m[1].trim();
-      const uri = await getMediaDataUri(fn);
-      if (uri) {
-        result = result.replace(m[0], `<img src="${uri}"`);
-      }
-    }
-    return result;
-  }
-
   async function extractImagesFromHtml(htmlText, defaultSide = 'back') {
     if (!htmlText || typeof htmlText !== 'string' || !htmlText.includes('<img')) {
       return { cleanText: cleanHtml(htmlText || ''), images: [] };
@@ -336,10 +323,10 @@ export async function parseAnkiPackageNative(fileInput, onProgress = null) {
         const altMatch = m[0].match(/alt=["']([^"']+)["']/i);
         const name = altMatch ? altMatch[1] : (fn || `Image Attachment ${images.length + 1}`);
         images.push({
-          id: `img_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`,
+          id: `img_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`,
           url: uri,
           side: defaultSide,
-          name: name
+          name
         });
       }
       cleanText = cleanText.replace(m[0], '');
@@ -354,7 +341,6 @@ export async function parseAnkiPackageNative(fileInput, onProgress = null) {
   });
   const db = new SQL.Database(dbBytes);
 
-  // Check available tables
   const tablesResult = db.exec("SELECT name FROM sqlite_master WHERE type='table'");
   const tables = new Set(tablesResult[0]?.values.map(v => v[0]) || []);
 
@@ -385,11 +371,17 @@ export async function parseAnkiPackageNative(fileInput, onProgress = null) {
   const deckIdToGroup = {};
   const createdGroups = {};
 
-  function getOrCreateGroup(name, parentId = null, groupType = 'unit') {
-    let cleanName = (name || '').trim();
-    if (parentId && cleanName.startsWith('Bio ')) {
-      cleanName = cleanName.slice(4).trim();
+  function hashString(str) {
+    let hash = 0;
+    for (let i = 0; i < str.length; i++) {
+      hash = (hash << 5) - hash + str.charCodeAt(i);
+      hash |= 0;
     }
+    return hash;
+  }
+
+  function getOrCreateGroup(name, parentId = null, groupType = 'unit') {
+    const cleanName = (name || 'Anki Deck').trim();
     const key = `${parentId}_${cleanName}`;
     if (createdGroups[key]) {
       return createdGroups[key].id;
@@ -397,7 +389,7 @@ export async function parseAnkiPackageNative(fileInput, onProgress = null) {
     const gid = `grp_${groups.length + 1}_${Math.abs(hashString(cleanName)) % 100000}`;
     const gObj = {
       id: gid,
-      parentId: parentId,
+      parentId,
       name: cleanName,
       type: groupType,
       color: '#c05638',
@@ -409,21 +401,12 @@ export async function parseAnkiPackageNative(fileInput, onProgress = null) {
     return gid;
   }
 
-  function hashString(str) {
-    let hash = 0;
-    for (let i = 0; i < str.length; i++) {
-      hash = (hash << 5) - hash + str.charCodeAt(i);
-      hash |= 0;
-    }
-    return hash;
-  }
-
   for (const [did, dname] of Object.entries(deckHierarchy)) {
     if (dname.includes('\x1f') || dname.includes('::')) {
       const parts = dname.split(/[\x1f]|::/).map(s => s.trim()).filter(Boolean);
       let parentId = null;
       parts.forEach((part, idx) => {
-        const gtype = idx === 0 ? 'class' : 'unit';
+        const gtype = idx === 0 ? 'class' : (idx === 1 ? 'unit' : 'lesson');
         parentId = getOrCreateGroup(part, parentId, gtype);
       });
       deckIdToGroup[did] = parentId;
@@ -494,13 +477,42 @@ export async function parseAnkiPackageNative(fileInput, onProgress = null) {
     const groupId = deckIdToGroup[did] || (groups[0]?.id || 'grp_default');
     const tags = (tagsStr || '').split(/\s+/).map(t => t.trim()).filter(Boolean);
 
-    // A. Image Occlusion Note
+    // A1. Native Anki 23.10+ Image Occlusion Note ({{c1::image-occlusion:rect:...}})
+    const hasNativeIoSyntax = fldValues.some(fv => fv.includes('image-occlusion:rect:'));
+    if (hasNativeIoSyntax) {
+      const occText = fldDict['Occlusion'] || fldValues.find(fv => fv.includes('image-occlusion:rect:')) || '';
+      const imgTag = fldDict['Image'] || fldValues.find(fv => fv.includes('<img')) || '';
+      const imgMatch = imgTag.match(/src=["']([^"']+)["']/i);
+      const imgFilename = imgMatch ? imgMatch[1] : '';
+      const boxes = parseNativeAnkiOcclusionBoxes(occText);
+      const imageDataUri = imgFilename ? await getMediaDataUri(imgFilename) : '';
+      const headerText = cleanHtml(fldDict['Header'] || '') || 'Identify diagram labels';
+      const backExtra = cleanHtml(fldDict['Back Extra'] || fldDict['Comments'] || '');
+
+      cards.push({
+        id: `card_io_native_${nid}`,
+        groupId,
+        type: 'image_occlusion',
+        front: headerText,
+        back: backExtra,
+        hint: '',
+        imageUrl: imageDataUri,
+        imageOcclusions: boxes,
+        occlusionMode: 'hide_all_guess_one',
+        boxSrs: {},
+        tags: [...tags, 'anki-occlusion'],
+        srs: { interval: 0, easeFactor: 2.5, reps: 0, state: 'new' }
+      });
+      continue;
+    }
+
+    // A2. Image Occlusion Enhanced Note (SVG masks)
     if (mname.includes('occlusion') || ('Image' in fldDict && ('Original Mask' in fldDict || 'Question Mask' in fldDict))) {
       const imgTag = fldDict['Image'] || '';
       const imgMatch = imgTag.match(/src=["']([^"']+)["']/i);
       const imgFilename = imgMatch ? imgMatch[1] : '';
 
-      const origMaskTag = fldDict['Original Mask'] || '';
+      const origMaskTag = fldDict['Original Mask'] || fldDict['Question Mask'] || '';
       const svgMatch = origMaskTag.match(/src=["']([^"']+)["']/i);
       const origSvgFn = svgMatch ? svgMatch[1] : '';
 
@@ -533,7 +545,7 @@ export async function parseAnkiPackageNative(fileInput, onProgress = null) {
 
       cards.push({
         id: `card_cloze_${nid}`,
-        groupId: groupId,
+        groupId,
         type: 'cloze',
         front: frontLabel,
         back: backImgRes.cleanText,
@@ -552,7 +564,7 @@ export async function parseAnkiPackageNative(fileInput, onProgress = null) {
       });
       clozeCount++;
     }
-    // C. Basic Note (or converted to Image card if images exist)
+    // C. Basic or Reversible Note (with optional attached images)
     else {
       const frontField = fldDict['Front'] || fldValues[0] || '';
       const backField = fldDict['Back'] || fldValues[1] || '';
@@ -561,11 +573,16 @@ export async function parseAnkiPackageNative(fileInput, onProgress = null) {
       const backImgRes = await extractImagesFromHtml(backField, 'back');
       const cardImages = [...frontImgRes.images, ...backImgRes.images];
       const hasImages = cardImages.length > 0;
-      const cardType = hasImages ? 'image' : 'basic';
+
+      // Detect Reversible note types in Anki ("Basic (and reversed card)")
+      const isOptionalRev = mname.includes('optional reversed');
+      const addReverseVal = (fldDict['Add Reverse'] || '').trim();
+      const isReversible = (mname.includes('reversed') && (!isOptionalRev || Boolean(addReverseVal)));
+      const cardType = isReversible ? 'reversible' : 'basic';
 
       cards.push({
         id: `card_basic_${nid}`,
-        groupId: groupId,
+        groupId,
         type: cardType,
         front: frontImgRes.cleanText || (hasImages ? 'Attached Diagram / Question' : 'Flashcard'),
         back: backImgRes.cleanText,
@@ -585,9 +602,9 @@ export async function parseAnkiPackageNative(fileInput, onProgress = null) {
     }
   }
 
-  // 5. Build Image Occlusion Diagram Cards
+  // 5. Build Image Occlusion Diagram Cards from SVG groups
   onProgress?.('Generating interactive diagram occlusion masks...', 90);
-  let ioCardsCount = 0;
+  let ioCardsCount = cards.filter(c => c.type === 'image_occlusion').length;
   for (const { imgFilename, origSvgFn, groupId, notes } of ioDiagramGroups.values()) {
     let boxes = [];
     if (origSvgFn) {
@@ -614,7 +631,7 @@ export async function parseAnkiPackageNative(fileInput, onProgress = null) {
 
     cards.push({
       id: `card_io_diag_${firstNid}`,
-      groupId: groupId,
+      groupId,
       type: 'image_occlusion',
       front: frontTitle,
       back: backNotes,

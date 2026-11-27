@@ -1,12 +1,13 @@
 /**
  * Card Editor Modal
- * Rich card creator supporting: Basic, Reversible, Cloze, Image, and Image Occlusion.
+ * Rich card creator supporting: Basic, Reversible, Cloze, and Image Occlusion,
+ * with multi-image attachments available on any card type (Basic, Reversible, Cloze).
  */
 
 import { storage } from '../storage.js';
-import { CARD_TYPES, OCCLUSION_MODES, GROUP_TYPES, createCard, createGroup, getClozeNumbers, sanitizeCardImages, cleanCardText, escapeHtml } from '../models.js';
+import { CARD_TYPES, OCCLUSION_MODES, GROUP_TYPES, createCard, createGroup, getClozeNumbers, sanitizeCardImages } from '../models.js';
 import { OcclusionEditor } from '../occlusionCanvas.js';
-import { openImageLightbox } from './treeView.js';
+import { escapeHtml, cleanCardText, getGroupLevelLabel, openImageLightbox, confirmDialog, showToast } from '../utils.js';
 
 export class CardEditorModal {
   constructor() {
@@ -29,7 +30,7 @@ export class CardEditorModal {
       <div class="modal-window modal-wide animate-scale-up">
         <div class="modal-header">
           <h3 id="card-editor-title">Create Flashcard</h3>
-          <button class="btn-close" id="btn-close-card-editor">&times;</button>
+          <button class="btn-close" id="btn-close-card-editor" title="Close (Esc)">&times;</button>
         </div>
 
         <div class="modal-body">
@@ -38,7 +39,7 @@ export class CardEditorModal {
             <div class="form-group card-deck-selector-group" style="margin-bottom: 1.15rem; padding-bottom: 0.95rem; border-bottom: 1px solid var(--border-color, #e5e7eb);">
               <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.4rem;">
                 <label class="form-label" for="card-group-select" style="margin-bottom: 0; font-weight: 600;">
-                  🎴 Deck / Subject
+                  🎴 Destination Deck / Folder
                 </label>
                 <button type="button" class="btn btn-ghost btn-xs" id="btn-toggle-inline-new-deck" style="color: var(--primary); font-weight: 600; font-size: 0.82rem; padding: 2px 8px; border-radius: 4px;">
                   ➕ Create New Deck
@@ -53,7 +54,7 @@ export class CardEditorModal {
                 </div>
                 <div style="display: flex; gap: 0.5rem; align-items: center;">
                   <input type="text" class="form-input" id="input-inline-deck-name" placeholder="e.g., Biology Unit 3" style="flex: 1; font-size: 0.88rem; padding: 0.45rem 0.65rem;" />
-                  <button type="button" class="btn btn-primary btn-sm" id="btn-inline-save-deck" style="white-space: nowrap; font-size: 0.82rem; padding: 0.45rem 0.8rem;">Create & Select</button>
+                  <button type="button" class="btn btn-primary btn-sm" id="btn-inline-save-deck" style="white-space: nowrap; font-size: 0.82rem; padding: 0.45rem 0.8rem;">Create &amp; Select</button>
                   <button type="button" class="btn btn-ghost btn-sm" id="btn-inline-cancel-deck" style="font-size: 0.82rem; padding: 0.45rem 0.6rem;">Cancel</button>
                 </div>
               </div>
@@ -63,10 +64,9 @@ export class CardEditorModal {
             <div class="form-group" style="margin-bottom: 1.15rem;">
               <label class="form-label" style="font-weight: 600;">Card Type</label>
               <div class="type-selector-pills">
-                <button type="button" class="pill-btn active" data-type="${CARD_TYPES.BASIC}">Basic</button>
-                <button type="button" class="pill-btn" data-type="${CARD_TYPES.REVERSIBLE}">Reversible</button>
-                <button type="button" class="pill-btn" data-type="${CARD_TYPES.CLOZE}">Cloze</button>
-                <button type="button" class="pill-btn" data-type="${CARD_TYPES.IMAGE}">Image</button>
+                <button type="button" class="pill-btn active" data-type="${CARD_TYPES.BASIC}">Basic (Q &amp; A)</button>
+                <button type="button" class="pill-btn" data-type="${CARD_TYPES.REVERSIBLE}">Reversible (2-Way)</button>
+                <button type="button" class="pill-btn" data-type="${CARD_TYPES.CLOZE}">Cloze (Fill-in-Blank)</button>
                 <button type="button" class="pill-btn" data-type="${CARD_TYPES.IMAGE_OCCLUSION}">Image Occlusion</button>
               </div>
             </div>
@@ -76,12 +76,12 @@ export class CardEditorModal {
               <!-- Basic & Reversible Fields -->
               <div class="card-type-section" id="section-basic">
                 <div class="form-group">
-                  <label class="form-label" for="input-card-front">Front (Prompt / Question)</label>
+                  <label class="form-label" for="input-card-front" id="label-card-front">Front (Prompt / Question)</label>
                   <textarea class="form-input form-textarea" id="input-card-front" rows="3" placeholder="What is the powerhouse of the cell?"></textarea>
                 </div>
 
                 <div class="form-group">
-                  <label class="form-label" for="input-card-back">Back (Answer)</label>
+                  <label class="form-label" for="input-card-back" id="label-card-back">Back (Answer)</label>
                   <textarea class="form-input form-textarea" id="input-card-back" rows="3" placeholder="The Mitochondria"></textarea>
                 </div>
               </div>
@@ -89,12 +89,12 @@ export class CardEditorModal {
               <!-- Cloze Deletion Fields -->
               <div class="card-type-section hidden" id="section-cloze">
                 <div class="cloze-toolbar">
-                  <span class="cloze-tip">Highlight text to create cloze:</span>
+                  <span class="cloze-tip">Highlight text to create a blank:</span>
                   <div style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
-                    <button type="button" class="btn btn-secondary btn-xs" id="btn-insert-cloze-new" title="Create a new deletion card (c1, c2, c3...)">
-                      [ ... ] New Cloze (c1, c2...)
+                    <button type="button" class="btn btn-secondary btn-xs" id="btn-insert-cloze-new" title="Create a new deletion card (c1, c2, c3...) [Ctrl+Shift+C]">
+                      [ ... ] New Blank (c1, c2...)
                     </button>
-                    <button type="button" class="btn btn-outline btn-xs" id="btn-insert-cloze-same" title="Create deletion with same number to test/reveal together">
+                    <button type="button" class="btn btn-outline btn-xs" id="btn-insert-cloze-same" title="Create blank with same number to test together [Alt+Shift+C]">
                       [ ... ] Same Number
                     </button>
                   </div>
@@ -103,27 +103,22 @@ export class CardEditorModal {
                   <label class="form-label" for="input-cloze-text">Cloze Text</label>
                   <textarea class="form-input form-textarea" id="input-cloze-text" rows="4" placeholder="Photosynthesis occurs in the {{c1::chloroplasts}} using {{c2::sunlight}}. Use {{c1::same number}} to group blanks together."></textarea>
                   <span class="form-helper" style="display: block; margin-top: 5px; font-size: 0.78rem; color: var(--text-muted);">
-                    💡 Each cloze number (c1, c2, c3...) creates a separate card. Blanks with the same number (e.g. c1) are tested together while all other blanks remain visible.
+                    💡 Each cloze number (c1, c2, c3...) creates a separate review card. Blanks with the same number (e.g. c1) are tested together while other blanks remain visible.
                   </span>
                 </div>
 
                 <div class="form-group">
-                  <label class="form-label" for="input-cloze-extra">Extra Notes / Back (Optional)</label>
-                  <textarea class="form-input form-textarea" id="input-cloze-extra" rows="2" placeholder="Additional explanation or context"></textarea>
+                  <label class="form-label" for="input-cloze-extra">Extra Notes / Back Explanation (Optional)</label>
+                  <textarea class="form-input form-textarea" id="input-cloze-extra" rows="2" placeholder="Additional explanation or context shown after revealing the blank"></textarea>
                 </div>
               </div>
 
-              <!-- Image Card Fields -->
-              <div class="card-type-section hidden" id="section-image">
+              <!-- Shared Image Attachments Panel (Available for Basic, Reversible, and Cloze cards!) -->
+              <div class="card-type-section" id="section-image-attachments" style="margin-top: 0.85rem; padding-top: 0.85rem; border-top: 1px dashed var(--border-color);">
                 <div class="form-group">
-                  <label class="form-label" for="input-image-front">Question / Prompt</label>
-                  <textarea class="form-input form-textarea" id="input-image-front" rows="3" placeholder="e.g. Draw or identify the basic structure of an amino acid"></textarea>
-                </div>
-
-                <div class="form-group" style="margin-top: 10px; margin-bottom: 12px;">
                   <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.45rem;">
                     <label class="form-label" style="margin-bottom: 0; font-weight: 600;">
-                      🖼️ Attached Images
+                      🖼️ Attached Images (Optional — Question or Answer side)
                     </label>
                     <span class="text-muted" style="font-size: 0.8rem; font-weight: 500;" id="image-attachments-count">
                       0 images attached
@@ -132,29 +127,25 @@ export class CardEditorModal {
 
                   <!-- Email-recipient style chips container -->
                   <div id="image-chips-container" class="image-chips-container">
-                    <span class="empty-chips-msg">No images attached yet. Add images below via browse, clipboard paste (Ctrl+V), or URL.</span>
+                    <span class="empty-chips-msg">No images attached. Browse, paste from clipboard (Ctrl+V), or attach a URL below.</span>
                   </div>
 
-                  <!-- Multi-image Upload Dropzone -->
-                  <div class="image-upload-zone" id="image-upload-dropzone" style="margin-top: 0.65rem;">
-                    <input type="file" id="input-image-file" accept="image/*" multiple class="file-input-hidden"/>
-                    <div class="upload-zone-content">
-                      <span class="upload-icon">📁</span>
-                      <span>Click to attach image(s), or paste image directly (Ctrl+V)</span>
+                  <div style="display: flex; gap: 0.65rem; flex-wrap: wrap; align-items: stretch; margin-top: 0.55rem;">
+                    <div class="image-upload-zone" id="image-upload-dropzone" style="flex: 1 1 240px; padding: 0.65rem 1rem;">
+                      <input type="file" id="input-image-file" accept="image/*" multiple class="file-input-hidden"/>
+                      <div class="upload-zone-content" style="flex-direction: row; justify-content: center; gap: 0.5rem; font-size: 0.84rem;">
+                        <span class="upload-icon" style="font-size: 1.15rem;">📁</span>
+                        <span>Upload image(s) or paste (Ctrl+V)</span>
+                      </div>
+                    </div>
+
+                    <div class="image-url-row" style="flex: 1 1 240px; display: flex; gap: 0.45rem; align-items: center;">
+                      <input type="url" class="form-input" id="input-image-url" placeholder="Or paste image URL (https://...)" style="flex: 1; font-size: 0.85rem; padding: 0.5rem 0.75rem;"/>
+                      <button type="button" class="btn btn-secondary btn-sm" id="btn-add-image-url" style="white-space: nowrap;">
+                        + Attach URL
+                      </button>
                     </div>
                   </div>
-
-                  <div class="image-url-row" style="margin-top: 8px; display: flex; gap: 0.5rem; align-items: center;">
-                    <input type="url" class="form-input" id="input-image-url" placeholder="Or enter image URL (https://...)" style="flex: 1;"/>
-                    <button type="button" class="btn btn-secondary btn-sm" id="btn-add-image-url" style="white-space: nowrap;">
-                      + Attach URL
-                    </button>
-                  </div>
-                </div>
-
-                <div class="form-group">
-                  <label class="form-label" for="input-image-back">Answer</label>
-                  <textarea class="form-input form-textarea" id="input-image-back" rows="3" placeholder="The correct answer or explanation"></textarea>
                 </div>
               </div>
 
@@ -207,11 +198,11 @@ export class CardEditorModal {
                   </div>
                 </div>
 
-                <!-- Occlusion Canvas Canvas Area -->
+                <!-- Occlusion Canvas Area -->
                 <div id="occlusion-editor-container" class="occlusion-canvas-outer hidden">
                   <div class="occlusion-toolbar" style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.75rem;">
                     <div>
-                      <span class="occlusion-helper" style="font-weight: 700;">Drag to draw occlusion boxes:</span>
+                      <span class="occlusion-helper" style="font-weight: 700;">Drag on the diagram to draw occlusion boxes:</span>
                       <span id="occ-box-count-badge" class="badge badge-neutral" style="margin-left: 0.5rem;">0 boxes</span>
                     </div>
                     <div style="display: flex; gap: 0.5rem;">
@@ -223,7 +214,7 @@ export class CardEditorModal {
                       </button>
                     </div>
                   </div>
-                  
+
                   <div id="occlusion-canvas-mount"></div>
                 </div>
               </div>
@@ -248,7 +239,7 @@ export class CardEditorModal {
                 <span id="card-added-feedback-text">✅ Card added!</span>
               </div>
               <button type="button" class="btn btn-secondary" id="btn-cancel-card">Cancel</button>
-              <button type="button" class="btn btn-outline" id="btn-add-card-continue" title="Save this card and keep dialog open to add another (Ctrl+Enter)">➕ Add Card</button>
+              <button type="button" class="btn btn-outline" id="btn-add-card-continue" title="Save this card and keep dialog open to add another (Ctrl+Enter)">➕ Add &amp; Create Another</button>
               <button type="submit" class="btn btn-primary" id="btn-save-card">Save Flashcard</button>
             </div>
           </form>
@@ -280,10 +271,11 @@ export class CardEditorModal {
     if (this.currentCard) {
       titleEl.textContent = 'Edit Flashcard';
       btnCancel.textContent = 'Cancel';
-      btnSave.textContent = 'Save Flashcard';
+      btnSave.textContent = 'Save Changes';
       if (btnAddContinue) btnAddContinue.classList.add('hidden');
       if (btnDelete) btnDelete.classList.remove('hidden');
-      this.activeType = this.currentCard.type || CARD_TYPES.BASIC;
+      const rawType = this.currentCard.type || CARD_TYPES.BASIC;
+      this.activeType = rawType === CARD_TYPES.IMAGE ? CARD_TYPES.BASIC : rawType;
       this._populateCardData(this.currentCard);
     } else {
       titleEl.textContent = 'Create Flashcard';
@@ -303,7 +295,7 @@ export class CardEditorModal {
         const frontInput = this.modalEl.querySelector('#input-card-front');
         if (frontInput) frontInput.focus();
       }
-    }, 100);
+    }, 80);
   }
 
   close() {
@@ -321,7 +313,6 @@ export class CardEditorModal {
     const select = this.modalEl.querySelector('#card-group-select');
     select.innerHTML = '';
 
-    // Build indented tree options
     const groupMap = new Map(groups.map(g => [g.id, { ...g, children: [] }]));
     const roots = [];
     for (const g of groupMap.values()) {
@@ -338,7 +329,7 @@ export class CardEditorModal {
         const opt = document.createElement('option');
         opt.value = node.id;
         const prefix = depth > 0 ? '— '.repeat(depth) : '';
-        opt.textContent = `${prefix}${node.name} (${node.type || 'folder'})`;
+        opt.textContent = `${prefix}${node.name} (${getGroupLevelLabel(node.type)})`;
         if (node.id === selectedId) {
           opt.selected = true;
           matched = true;
@@ -353,7 +344,6 @@ export class CardEditorModal {
 
     appendOptions(roots, 0);
 
-    // Option to quickly create a new deck right from dropdown
     const createOpt = document.createElement('option');
     createOpt.value = '__create_new__';
     createOpt.textContent = '➕ Create New Deck...';
@@ -403,24 +393,40 @@ export class CardEditorModal {
     this._lastSelectedGroupId = newDeck.id;
     input.value = '';
     this._toggleInlineNewDeckPanel(false);
+    showToast(`Created deck "${name}"`, 'success');
     return newDeck;
   }
 
   _switchTypeTab(type) {
-    this.activeType = type;
+    const normalizedType = type === CARD_TYPES.IMAGE ? CARD_TYPES.BASIC : type;
+    this.activeType = normalizedType;
+
     this.modalEl.querySelectorAll('.pill-btn').forEach(btn => {
-      btn.classList.toggle('active', btn.dataset.type === type);
+      btn.classList.toggle('active', btn.dataset.type === normalizedType);
     });
 
     const secBasic = this.modalEl.querySelector('#section-basic');
     const secCloze = this.modalEl.querySelector('#section-cloze');
-    const secImage = this.modalEl.querySelector('#section-image');
+    const secImages = this.modalEl.querySelector('#section-image-attachments');
     const secOcc = this.modalEl.querySelector('#section-occlusion');
 
-    secBasic.classList.toggle('hidden', type !== CARD_TYPES.BASIC && type !== CARD_TYPES.REVERSIBLE);
-    secCloze.classList.toggle('hidden', type !== CARD_TYPES.CLOZE);
-    secImage.classList.toggle('hidden', type !== CARD_TYPES.IMAGE);
-    secOcc.classList.toggle('hidden', type !== CARD_TYPES.IMAGE_OCCLUSION);
+    const isBasicOrRev = normalizedType === CARD_TYPES.BASIC || normalizedType === CARD_TYPES.REVERSIBLE;
+    secBasic.classList.toggle('hidden', !isBasicOrRev);
+    secCloze.classList.toggle('hidden', normalizedType !== CARD_TYPES.CLOZE);
+    secImages.classList.toggle('hidden', normalizedType === CARD_TYPES.IMAGE_OCCLUSION);
+    secOcc.classList.toggle('hidden', normalizedType !== CARD_TYPES.IMAGE_OCCLUSION);
+
+    const lblFront = this.modalEl.querySelector('#label-card-front');
+    const lblBack = this.modalEl.querySelector('#label-card-back');
+    if (lblFront && lblBack) {
+      if (normalizedType === CARD_TYPES.REVERSIBLE) {
+        lblFront.textContent = 'Side 1 (Term / Prompt — Tested Both Ways)';
+        lblBack.textContent = 'Side 2 (Definition / Answer — Tested Both Ways)';
+      } else {
+        lblFront.textContent = 'Front (Prompt / Question)';
+        lblBack.textContent = 'Back (Answer)';
+      }
+    }
   }
 
   _renderImageChips() {
@@ -435,7 +441,7 @@ export class CardEditorModal {
 
     if (this.attachedImages.length === 0) {
       container.innerHTML = `
-        <span class="empty-chips-msg">No images attached yet. Add images below via browse, clipboard paste (Ctrl+V), or URL.</span>
+        <span class="empty-chips-msg">No images attached. Browse, paste from clipboard (Ctrl+V), or attach a URL below.</span>
       `;
       return;
     }
@@ -458,7 +464,6 @@ export class CardEditorModal {
       `;
     }).join('');
 
-    // Wire events on chips
     container.querySelectorAll('.chip-preview-thumb, .btn-chip-preview').forEach(el => {
       el.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -470,16 +475,14 @@ export class CardEditorModal {
     container.querySelectorAll('.btn-chip-side-toggle').forEach(btn => {
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
-        const id = btn.dataset.imgId;
-        this._toggleImageSide(id);
+        this._toggleImageSide(btn.dataset.imgId);
       });
     });
 
     container.querySelectorAll('.btn-chip-remove').forEach(btn => {
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
-        const id = btn.dataset.imgId;
-        this._removeAttachedImage(id);
+        this._removeAttachedImage(btn.dataset.imgId);
       });
     });
   }
@@ -512,7 +515,7 @@ export class CardEditorModal {
   }
 
   _populateCardData(card) {
-    const sanitized = sanitizeCardImages(card);
+    const sanitized = sanitizeCardImages({ ...card });
 
     const frontClean = cleanCardText(sanitized.front || '');
     const backClean = cleanCardText(sanitized.back || '');
@@ -522,11 +525,9 @@ export class CardEditorModal {
     this.modalEl.querySelector('#input-card-back').value = backClean;
     this.modalEl.querySelector('#input-cloze-text').value = clozeClean;
     this.modalEl.querySelector('#input-cloze-extra').value = backClean;
-    this.modalEl.querySelector('#input-image-front').value = frontClean;
-    this.modalEl.querySelector('#input-image-back').value = backClean;
     this.modalEl.querySelector('#input-image-url').value = '';
     this.modalEl.querySelector('#input-occ-title').value = frontClean;
-    this.modalEl.querySelector('#input-occ-url').value = sanitized.imageUrl || '';
+    this.modalEl.querySelector('#input-occ-url').value = sanitized.type === CARD_TYPES.IMAGE_OCCLUSION ? (sanitized.imageUrl || '') : '';
     this.modalEl.querySelector('#input-card-hint').value = sanitized.hint || '';
     this.modalEl.querySelector('#input-card-tags').value = (sanitized.tags || []).join(', ');
 
@@ -534,15 +535,14 @@ export class CardEditorModal {
     const occRadio = this.modalEl.querySelector(`input[name="input-occ-mode"][value="${occMode}"]`);
     if (occRadio) occRadio.checked = true;
 
-    // Populate attached images
-    if (Array.isArray(sanitized.images) && sanitized.images.length > 0) {
+    if (sanitized.type !== CARD_TYPES.IMAGE_OCCLUSION && Array.isArray(sanitized.images) && sanitized.images.length > 0) {
       this.attachedImages = sanitized.images.map((img, idx) => ({
         id: img.id || `img_${idx + 1}`,
         url: img.url,
         name: img.name || `Image Attachment ${idx + 1}`,
         side: img.side || 'back'
       }));
-    } else if (sanitized.imageUrl && sanitized.type === CARD_TYPES.IMAGE) {
+    } else if (sanitized.type !== CARD_TYPES.IMAGE_OCCLUSION && sanitized.imageUrl) {
       this.attachedImages = [{
         id: 'img_1',
         url: sanitized.imageUrl,
@@ -551,10 +551,6 @@ export class CardEditorModal {
       }];
     } else {
       this.attachedImages = [];
-    }
-
-    if (this.attachedImages.length > 0 && sanitized.type !== CARD_TYPES.IMAGE_OCCLUSION) {
-      this.activeType = CARD_TYPES.IMAGE;
     }
 
     this._renderImageChips();
@@ -575,7 +571,10 @@ export class CardEditorModal {
     this.attachedImages = [];
     this._renderImageChips();
     this.modalEl.querySelector('#occlusion-editor-container').classList.add('hidden');
-    this.occlusionEditor = null;
+    if (this.occlusionEditor) {
+      this.occlusionEditor.destroy();
+      this.occlusionEditor = null;
+    }
     this._toggleInlineNewDeckPanel(false);
   }
 
@@ -584,8 +583,6 @@ export class CardEditorModal {
     this.modalEl.querySelector('#input-card-back').value = '';
     this.modalEl.querySelector('#input-cloze-text').value = '';
     this.modalEl.querySelector('#input-cloze-extra').value = '';
-    this.modalEl.querySelector('#input-image-front').value = '';
-    this.modalEl.querySelector('#input-image-back').value = '';
     this.modalEl.querySelector('#input-image-url').value = '';
     this.modalEl.querySelector('#input-occ-title').value = '';
     this.modalEl.querySelector('#input-occ-url').value = '';
@@ -610,17 +607,11 @@ export class CardEditorModal {
 
     setTimeout(() => {
       if (this.activeType === CARD_TYPES.CLOZE) {
-        const el = this.modalEl.querySelector('#input-cloze-text');
-        if (el) el.focus();
-      } else if (this.activeType === CARD_TYPES.IMAGE) {
-        const el = this.modalEl.querySelector('#input-image-front');
-        if (el) el.focus();
+        this.modalEl.querySelector('#input-cloze-text')?.focus();
       } else if (this.activeType === CARD_TYPES.IMAGE_OCCLUSION) {
-        const el = this.modalEl.querySelector('#input-occ-title');
-        if (el) el.focus();
+        this.modalEl.querySelector('#input-occ-title')?.focus();
       } else {
-        const el = this.modalEl.querySelector('#input-card-front');
-        if (el) el.focus();
+        this.modalEl.querySelector('#input-card-front')?.focus();
       }
     }, 50);
   }
@@ -663,8 +654,15 @@ export class CardEditorModal {
     }
 
     if (btnClearAll) {
-      btnClearAll.onclick = () => {
-        if (this.occlusionEditor && confirm('Clear all occlusion boxes from this image?')) {
+      btnClearAll.onclick = async () => {
+        if (!this.occlusionEditor || this.occlusionEditor.getBoxes().length === 0) return;
+        const confirmed = await confirmDialog({
+          title: 'Clear All Occlusion Boxes',
+          message: 'Remove all drawn occlusion boxes from this diagram?',
+          confirmText: 'Clear Boxes',
+          danger: true
+        });
+        if (confirmed) {
           this.occlusionEditor.setBoxes([]);
           updateBadge(0);
           if (btnDelete) btnDelete.disabled = true;
@@ -676,6 +674,20 @@ export class CardEditorModal {
   _attachEvents() {
     this.modalEl.querySelector('#btn-close-card-editor').onclick = () => this.close();
     this.modalEl.querySelector('#btn-cancel-card').onclick = () => this.close();
+
+    // Close on backdrop click or Escape key
+    this.modalEl.addEventListener('click', (e) => {
+      if (e.target === this.modalEl) this.close();
+    });
+
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !this.modalEl.classList.contains('hidden')) {
+        if (document.getElementById('app-confirm-modal')) return;
+        const lightbox = document.getElementById('image-lightbox-modal');
+        if (lightbox && !lightbox.classList.contains('hidden')) return;
+        this.close();
+      }
+    });
 
     // Inline deck creation events
     const btnToggleDeck = this.modalEl.querySelector('#btn-toggle-inline-new-deck');
@@ -706,6 +718,7 @@ export class CardEditorModal {
           e.preventDefault();
           await this._createInlineDeck();
         } else if (e.key === 'Escape') {
+          e.stopPropagation();
           this._toggleInlineNewDeckPanel(false);
         }
       });
@@ -725,7 +738,7 @@ export class CardEditorModal {
       });
     }
 
-    // "Add Card" button (keeps dialog open for continuous entry)
+    // "Add & Create Another" button
     const btnAddContinue = this.modalEl.querySelector('#btn-add-card-continue');
     if (btnAddContinue) {
       btnAddContinue.onclick = async (e) => {
@@ -734,22 +747,29 @@ export class CardEditorModal {
       };
     }
 
-    // "Delete Card" button (for editing existing cards)
+    // "Delete Card" button
     const btnDelete = this.modalEl.querySelector('#btn-delete-card');
     if (btnDelete) {
       btnDelete.onclick = async (e) => {
         e.preventDefault();
         if (!this.currentCard) return;
-        if (confirm('Are you sure you want to permanently delete this flashcard?')) {
+        const confirmed = await confirmDialog({
+          title: 'Delete Flashcard',
+          message: 'Are you sure you want to permanently delete this flashcard?',
+          confirmText: 'Delete Card',
+          danger: true
+        });
+        if (confirmed) {
           const cardId = this.currentCard.id;
           await storage.deleteCard(cardId);
           window.dispatchEvent(new CustomEvent('card-deleted', { detail: { cardId } }));
+          showToast('Flashcard deleted', 'info');
           this.close();
         }
       };
     }
 
-    // Form keydown shortcut: Ctrl+Enter / Cmd+Enter to quickly add card
+    // Form keydown shortcut: Ctrl+Enter / Cmd+Enter to quickly save card
     const form = this.modalEl.querySelector('#card-editor-form');
     form.addEventListener('keydown', async (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
@@ -789,7 +809,6 @@ export class CardEditorModal {
       textareaCloze.value = val.substring(0, start) + replacement + val.substring(end);
       textareaCloze.focus();
 
-      // Highlight the inserted inner text
       const newStart = start + `{{c${clozeNum}::`.length;
       const newEnd = newStart + selected.length;
       textareaCloze.setSelectionRange(newStart, newEnd);
@@ -871,10 +890,10 @@ export class CardEditorModal {
       }
     };
 
-    // Paste handler for images
+    // Paste handler for images (attaches image to current card type without switching off Basic/Reversible/Cloze!)
     window.addEventListener('paste', (e) => {
       if (this.modalEl.classList.contains('hidden')) return;
-      const items = (e.clipboardData || e.originalEvent.clipboardData).items;
+      const items = (e.clipboardData || e.originalEvent?.clipboardData)?.items || [];
       for (const item of items) {
         if (item.type.indexOf('image') !== -1) {
           const blob = item.getAsFile();
@@ -883,11 +902,12 @@ export class CardEditorModal {
             if (this.activeType === CARD_TYPES.IMAGE_OCCLUSION) {
               occUrlInput.value = event.target.result;
               this._initOcclusionEditor(event.target.result, []);
-            } else if (this.activeType === CARD_TYPES.IMAGE) {
-              this._addAttachedImage(event.target.result, 'Pasted Image', 'back');
             } else {
-              this._switchTypeTab(CARD_TYPES.IMAGE);
-              this._addAttachedImage(event.target.result, 'Pasted Image', 'back');
+              // If user is currently focused in the Front textarea, default pasted image to 'front', else 'back'
+              const activeId = document.activeElement?.id || '';
+              const side = (activeId === 'input-card-front' || activeId === 'input-cloze-text') ? 'front' : 'back';
+              this._addAttachedImage(event.target.result, 'Pasted Image', side);
+              showToast(`Attached pasted image to ${side === 'front' ? 'Question (Front)' : 'Answer (Back)'}`, 'success');
             }
           };
           reader.readAsDataURL(blob);
@@ -908,17 +928,25 @@ export class CardEditorModal {
   }
 
   async _saveCardData(closeAfter = true) {
-    // If user entered a name in the inline new deck field, create and select it first
     const inlineDeckInput = this.modalEl.querySelector('#input-inline-deck-name');
     if (inlineDeckInput && inlineDeckInput.value.trim()) {
       await this._createInlineDeck();
     }
 
     const groupSelect = this.modalEl.querySelector('#card-group-select');
-    let groupId = groupSelect ? groupSelect.value : '';
+    const groupId = groupSelect ? groupSelect.value : '';
     if (!groupId || groupId === '__create_new__') {
-      alert('Please select or create a destination deck.');
+      showToast('Please select or create a destination deck.', 'warning');
       return false;
+    }
+
+    // If user typed a URL in the image URL box without clicking "+ Attach URL", attach it automatically
+    if (this.activeType !== CARD_TYPES.IMAGE_OCCLUSION) {
+      const pendingUrl = this.modalEl.querySelector('#input-image-url')?.value.trim();
+      if (pendingUrl) {
+        this._addAttachedImage(pendingUrl, 'Linked Image', 'back');
+        this.modalEl.querySelector('#input-image-url').value = '';
+      }
     }
 
     const hint = this.modalEl.querySelector('#input-card-hint').value.trim();
@@ -930,44 +958,31 @@ export class CardEditorModal {
     let clozeText = '';
     let imageUrl = '';
     let imageOcclusions = [];
+    const clozeMode = OCCLUSION_MODES.HIDE_ONE_GUESS_ONE;
 
-    let clozeMode = OCCLUSION_MODES.HIDE_ONE_GUESS_ONE;
+    const hasFrontImg = this.attachedImages.some(img => img.side === 'front');
+    const hasBackImg = this.attachedImages.some(img => img.side !== 'front');
 
     if (this.activeType === CARD_TYPES.BASIC || this.activeType === CARD_TYPES.REVERSIBLE) {
       front = this.modalEl.querySelector('#input-card-front').value.trim();
       back = this.modalEl.querySelector('#input-card-back').value.trim();
-      if (!front || !back) {
-        alert('Please fill in both the Front and Back fields.');
+      if ((!front && !hasFrontImg) || (!back && !hasBackImg)) {
+        showToast('Please provide a question (or front image) and an answer (or back image).', 'warning');
         return false;
       }
     } else if (this.activeType === CARD_TYPES.CLOZE) {
       clozeText = this.modalEl.querySelector('#input-cloze-text').value.trim();
       back = this.modalEl.querySelector('#input-cloze-extra').value.trim();
-      front = 'Cloze: ' + clozeText.substring(0, 40) + '...';
       if (!clozeText) {
-        alert('Please enter text for the cloze card.');
+        showToast('Please enter text for the cloze card.', 'warning');
         return false;
       }
-      clozeMode = OCCLUSION_MODES.HIDE_ONE_GUESS_ONE;
-    } else if (this.activeType === CARD_TYPES.IMAGE) {
-      front = this.modalEl.querySelector('#input-image-front').value.trim();
-      back = this.modalEl.querySelector('#input-image-back').value.trim();
-
-      const pendingUrl = this.modalEl.querySelector('#input-image-url').value.trim();
-      if (pendingUrl) {
-        this._addAttachedImage(pendingUrl, 'Linked Image', 'back');
-        this.modalEl.querySelector('#input-image-url').value = '';
-      }
-
-      if (this.attachedImages.length === 0) {
-        alert('Please attach at least one image for an Image card.');
+      // If user forgot to insert a {{c1::...}} tag, wrap the text or warn them
+      if (getClozeNumbers(clozeText).length === 0) {
+        showToast('Tip: Highlight a word and click "[ ... ] New Blank" to create a {{c1::blank}}.', 'warning');
         return false;
       }
-      if (!front && !back) {
-        alert('Please provide a prompt/question or answer for this card.');
-        return false;
-      }
-      imageUrl = this.attachedImages[0].url;
+      front = 'Cloze: ' + clozeText.substring(0, 45) + (clozeText.length > 45 ? '...' : '');
     }
 
     let occlusionMode = 'hide_all_guess_one';
@@ -975,18 +990,21 @@ export class CardEditorModal {
       front = this.modalEl.querySelector('#input-occ-title').value.trim() || 'Identify diagram labels';
       imageUrl = this.modalEl.querySelector('#input-occ-url').value.trim();
       if (!imageUrl) {
-        alert('Please upload or provide an image for the occlusion card.');
+        showToast('Please upload or provide an image for the occlusion diagram.', 'warning');
         return false;
       }
       imageOcclusions = this.occlusionEditor ? this.occlusionEditor.getBoxes() : [];
       if (imageOcclusions.length === 0) {
-        alert('Please draw at least one occlusion box over the image diagram.');
+        showToast('Please drag on the image to draw at least one occlusion box.', 'warning');
         return false;
       }
       const modeRadio = this.modalEl.querySelector('input[name="input-occ-mode"]:checked');
       if (modeRadio) occlusionMode = modeRadio.value;
       back = '';
     }
+
+    const isOcclusion = this.activeType === CARD_TYPES.IMAGE_OCCLUSION;
+    const savedImages = !isOcclusion ? [...this.attachedImages] : [];
 
     const cardData = {
       ...(this.currentCard || {}),
@@ -998,9 +1016,9 @@ export class CardEditorModal {
       clozeText,
       clozeMode,
       clozeSrs: this.currentCard ? this.currentCard.clozeSrs : {},
-      images: this.activeType === CARD_TYPES.IMAGE ? [...this.attachedImages] : (this.currentCard?.images || []),
-      imageUrl: this.activeType === CARD_TYPES.IMAGE && this.attachedImages.length > 0 ? this.attachedImages[0].url : imageUrl,
-      imageSide: this.activeType === CARD_TYPES.IMAGE && this.attachedImages.length > 0 ? (this.attachedImages[0].side || 'back') : 'back',
+      images: savedImages,
+      imageUrl: isOcclusion ? imageUrl : (savedImages[0]?.url || ''),
+      imageSide: !isOcclusion && savedImages.length > 0 ? (savedImages[0].side || 'back') : 'back',
       imageOcclusions,
       occlusionMode,
       boxSrs: this.currentCard ? this.currentCard.boxSrs : {},
@@ -1027,7 +1045,7 @@ export class CardEditorModal {
       const feedbackEl = this.modalEl.querySelector('#card-added-feedback');
       const feedbackText = this.modalEl.querySelector('#card-added-feedback-text');
       if (feedbackEl && feedbackText) {
-        feedbackText.textContent = `Card #${this.cardsAddedCount} added to "${cleanDeckName}"!`;
+        feedbackText.textContent = `✅ Card #${this.cardsAddedCount} added to "${cleanDeckName}"!`;
         feedbackEl.classList.remove('hidden');
         if (this._feedbackTimeout) clearTimeout(this._feedbackTimeout);
         this._feedbackTimeout = setTimeout(() => {

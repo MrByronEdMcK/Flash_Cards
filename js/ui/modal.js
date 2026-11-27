@@ -5,24 +5,30 @@
 
 import { storage } from '../storage.js';
 import { GROUP_TYPES, CARD_TYPES, OCCLUSION_MODES, createGroup, createCard } from '../models.js';
-import { IMPORT_SERVICES, parseImport, fetchGizmoShareLink, AI_PROMPT_TEMPLATE, AI_SAMPLE_CARDS } from '../importers.js';
+import { IMPORT_SERVICES, parseImport, fetchGizmoShareLink, AI_PROMPT_TEMPLATE } from '../importers.js';
 import { getDateString } from '../srs.js';
-
-function escapeHtml(str) {
-  if (!str) return '';
-  return String(str)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
+import { escapeHtml, getGroupLevelLabel, showToast } from '../utils.js';
 
 export class ModalManager {
   constructor() {
     this._initGroupModal();
     this._initImportExportModal();
     this._initSettingsModal();
+    this._setupEscapeAndBackdropClose();
+  }
+
+  _setupEscapeAndBackdropClose() {
+    window.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape') return;
+      if (document.getElementById('app-confirm-modal')) return;
+      if (this.groupModalEl && !this.groupModalEl.classList.contains('hidden')) {
+        this.closeGroupModal();
+      } else if (this.ioModalEl && !this.ioModalEl.classList.contains('hidden')) {
+        this.ioModalEl.classList.add('hidden');
+      } else if (this.settingsModalEl && !this.settingsModalEl.classList.contains('hidden')) {
+        this._cancelSettings();
+      }
+    });
   }
 
   // --- Group (Folder) Modal ---
@@ -34,7 +40,7 @@ export class ModalManager {
       <div class="modal-window animate-scale-up">
         <div class="modal-header">
           <h3 id="group-modal-title">New Folder / Deck</h3>
-          <button class="btn-close" id="btn-close-group-modal">&times;</button>
+          <button class="btn-close" id="btn-close-group-modal" title="Close (Esc)">&times;</button>
         </div>
         <div class="modal-body">
           <form id="group-form">
@@ -47,11 +53,11 @@ export class ModalManager {
               <div class="form-group">
                 <label class="form-label" for="select-group-type">Folder / Deck Level</label>
                 <select class="form-input" id="select-group-type">
-                  <option value="${GROUP_TYPES.CLASS}">Class / Subject (Main Level)</option>
-                  <option value="${GROUP_TYPES.UNIT}">Unit</option>
+                  <option value="${GROUP_TYPES.CLASS}">Class / Subject (Top Level)</option>
+                  <option value="${GROUP_TYPES.UNIT}">Unit / Folder</option>
                   <option value="${GROUP_TYPES.LESSON}">Lesson</option>
                   <option value="${GROUP_TYPES.CONCEPT}">Concept</option>
-                  <option value="${GROUP_TYPES.CUSTOM}">Custom Deck</option>
+                  <option value="${GROUP_TYPES.CUSTOM}">Deck</option>
                 </select>
               </div>
 
@@ -83,6 +89,9 @@ export class ModalManager {
 
     el.querySelector('#btn-close-group-modal').onclick = () => this.closeGroupModal();
     el.querySelector('#btn-cancel-group').onclick = () => this.closeGroupModal();
+    el.addEventListener('click', (e) => {
+      if (e.target === el) this.closeGroupModal();
+    });
 
     el.querySelector('#group-form').onsubmit = async (e) => {
       e.preventDefault();
@@ -102,10 +111,12 @@ export class ModalManager {
           existing.color = color;
           existing.parentId = parentId;
           await storage.saveGroup(existing);
+          showToast(`Updated "${name}"`, 'success');
         }
       } else {
         const group = createGroup({ name, type, color, parentId });
         await storage.saveGroup(group);
+        showToast(`Created "${name}"`, 'success');
       }
 
       this.closeGroupModal();
@@ -124,23 +135,22 @@ export class ModalManager {
     const colorInput = this.groupModalEl.querySelector('#input-group-color');
     const parentSelect = this.groupModalEl.querySelector('#select-group-parent');
 
-    // Populate parents
     parentSelect.innerHTML = '<option value="">None (Top-level Class)</option>';
     for (const g of groups) {
-      if (this.editingGroupId && g.id === this.editingGroupId) continue; // Prevent parenting to self
+      if (this.editingGroupId && g.id === this.editingGroupId) continue;
       const opt = document.createElement('option');
       opt.value = g.id;
-      opt.textContent = `${g.name} (${g.type || 'folder'})`;
+      opt.textContent = `${g.name} (${getGroupLevelLabel(g.type)})`;
       parentSelect.appendChild(opt);
     }
 
     if (this.editingGroupId) {
       const g = await storage.getGroup(this.editingGroupId);
       titleEl.textContent = 'Edit Folder / Deck';
-      nameInput.value = g.name;
-      typeSelect.value = g.type || GROUP_TYPES.CUSTOM;
-      colorInput.value = g.color || '#c05638';
-      parentSelect.value = g.parentId || '';
+      nameInput.value = g ? g.name : '';
+      typeSelect.value = (g && g.type) ? g.type : GROUP_TYPES.CUSTOM;
+      colorInput.value = (g && g.color) ? g.color : '#c05638';
+      parentSelect.value = (g && g.parentId) ? g.parentId : '';
     } else {
       titleEl.textContent = 'New Folder / Deck';
       nameInput.value = '';
@@ -177,14 +187,14 @@ export class ModalManager {
     el.innerHTML = `
       <div class="modal-window modal-window-lg animate-scale-up">
         <div class="modal-header">
-          <h3 id="io-modal-title">Deck Import & Backup</h3>
-          <button class="btn-close" id="btn-close-io-modal">&times;</button>
+          <h3 id="io-modal-title">Deck Import &amp; Backup</h3>
+          <button class="btn-close" id="btn-close-io-modal" title="Close (Esc)">&times;</button>
         </div>
         <div class="modal-body">
           <div class="io-tabs">
             <button class="tab-btn active" id="tab-btn-import">📥 Import Cards</button>
             <button class="tab-btn" id="tab-btn-ai-template">✨ AI Prompt Template</button>
-            <button class="tab-btn" id="tab-btn-export">📤 Export & Backup</button>
+            <button class="tab-btn" id="tab-btn-export">📤 Export &amp; Backup</button>
           </div>
 
           <!-- Import Tab -->
@@ -205,7 +215,7 @@ export class ModalManager {
               </div>
 
               <p class="io-description" style="margin-top: 8px; margin-bottom: 8px;">
-                Easily import cards from <strong>Anki</strong> (.apkg or notes), <strong>Gizmo.ai</strong>, <strong>Quizlet</strong>, or restore a <strong>StudyCards Backup</strong>.
+                Easily import cards from <strong>Anki</strong> (.apkg or notes), <strong>Quizlet / Knowt</strong>, <strong>RemNote</strong>, <strong>CSV / Excel / Brainscape</strong>, <strong>Gizmo.ai</strong>, or restore a <strong>StudyCards Backup</strong>.
               </p>
 
               <!-- Service Selector -->
@@ -214,18 +224,20 @@ export class ModalManager {
                 <select class="form-input" id="select-import-service">
                   <option value="auto">✨ Auto-Detect Format</option>
                   <option value="anki-apkg">📦 Anki Deck Package (.apkg with Images &amp; Masks)</option>
-                  <option value="anki">🟢 Anki Notes (.txt / .tsv with Cloze)</option>
-                  <option value="gizmo">⚡ Gizmo.ai (Share Link / Deck)</option>
-                  <option value="quizlet">🔵 Quizlet (Text / TSV / CSV)</option>
+                  <option value="anki">🟢 Anki Notes (.txt / .tsv with #directives &amp; Cloze)</option>
+                  <option value="quizlet">🔵 Quizlet / Knowt (Text / TSV / CSV / JSON)</option>
+                  <option value="remnote">🟣 RemNote (.md / .txt with ::, :::, {{cloze}})</option>
+                  <option value="csv">📊 Spreadsheet CSV / TSV (Excel, Sheets, Brainscape, Cram)</option>
+                  <option value="gizmo">⚡ Gizmo.ai (Share Link / Deck Text)</option>
                   <option value="studycards">🎴 StudyCards Backup (.json)</option>
                 </select>
                 <div id="import-service-guide" class="import-service-guide"></div>
 
-                <!-- Gizmo.ai Share Link Input (Shown when Gizmo is chosen) -->
+                <!-- Gizmo.ai Share Link Input -->
                 <div id="panel-gizmo-link" class="gizmo-link-panel hidden">
                   <div class="gizmo-link-header">
                     <label class="form-label" for="input-gizmo-url" style="margin: 0; font-weight: 700;">🔗 Gizmo.ai Deck Share Link</label>
-                    <span class="gizmo-link-hint">Paste link from gizmo.ai</span>
+                    <span class="gizmo-link-hint">Paste public link from gizmo.ai</span>
                   </div>
                   <div class="gizmo-link-input-group">
                     <input type="url" class="form-input" id="input-gizmo-url" placeholder="https://app.gizmo.ai/deck/... or https://gizmo.ai/deck/..." />
@@ -248,11 +260,11 @@ export class ModalManager {
                 <!-- File Dropzone -->
                 <div id="panel-import-file" class="import-panel">
                   <div class="import-dropzone" id="import-dropzone">
-                    <input type="file" id="input-import-file" accept=".apkg,.txt,.tsv,.csv,.json" class="file-input-hidden"/>
+                    <input type="file" id="input-import-file" accept=".apkg,.txt,.tsv,.csv,.md,.json" class="file-input-hidden"/>
                     <div class="upload-zone-content">
                       <span class="upload-icon">📄</span>
                       <span id="import-file-label" class="upload-label-main">Click or drag a flashcard file here</span>
-                      <span id="import-file-sub" class="upload-label-sub">Accepts Anki (.apkg/.txt), Quizlet, Gizmo, and Backup (.json) files</span>
+                      <span id="import-file-sub" class="upload-label-sub">Accepts Anki (.apkg/.txt), Quizlet, RemNote (.md), CSV/TSV, and Backup (.json) files</span>
                     </div>
                   </div>
                 </div>
@@ -262,10 +274,10 @@ export class ModalManager {
                   <textarea class="form-input form-textarea font-mono" id="textarea-import-paste" rows="4" placeholder="Paste your exported flashcard text here...&#10;Example:&#10;Mitochondria&#9;The powerhouse of the cell&#10;Chloroplast&#9;Site of photosynthesis in plants"></textarea>
                 </div>
 
-                <!-- Delimiter / Separator Options (Shown for Quizlet) -->
+                <!-- Delimiter / Separator Options -->
                 <div id="group-delimiter-options" class="delimiter-options-card hidden">
                   <div class="delimiter-options-title">
-                    <span>⚙️ Delimiter Options (Quizlet / Delimited Text)</span>
+                    <span>⚙️ Delimiter Options (Quizlet / CSV / Delimited Text)</span>
                   </div>
                   <div class="delimiter-options-grid">
                     <div class="delimiter-field">
@@ -311,7 +323,7 @@ export class ModalManager {
                 </div>
               </div>
 
-              <!-- Native Backup Restore Options (only shown for StudyCards JSON) -->
+              <!-- Native Backup Restore Options -->
               <div id="group-native-backup-options" class="form-group hidden" style="margin-top: 14px;">
                 <label class="form-label">3. Restore Mode</label>
                 <div class="radio-group">
@@ -395,7 +407,6 @@ export class ModalManager {
                 </p>
               </div>
 
-              <!-- Action Bar -->
               <div class="ai-template-actions">
                 <button type="button" class="btn btn-primary" id="btn-copy-ai-template">
                   📋 Copy Prompt Template
@@ -405,7 +416,6 @@ export class ModalManager {
                 </button>
               </div>
 
-              <!-- Card Types Cards Breakdown -->
               <div class="ai-types-overview">
                 <div class="ai-type-pill basic">
                   <span class="type-icon">🟢</span>
@@ -430,10 +440,9 @@ export class ModalManager {
                 </div>
               </div>
 
-              <!-- Prompt Monospace Viewer -->
               <div class="ai-prompt-viewer-card">
                 <div class="ai-viewer-bar">
-                  <span class="ai-viewer-title">System Prompt & Instructions</span>
+                  <span class="ai-viewer-title">System Prompt &amp; Instructions</span>
                   <button type="button" class="btn btn-sm btn-secondary" id="btn-viewer-copy">📋 Copy</button>
                 </div>
                 <textarea class="form-input font-mono ai-prompt-textarea" id="textarea-ai-prompt" readonly rows="14"></textarea>
@@ -450,15 +459,15 @@ export class ModalManager {
             <div class="backup-tip-banner" style="background: var(--bg-subtle); border: 1px solid var(--border-color); border-radius: var(--radius-sm); padding: 0.75rem 1rem; margin: 12px 0; font-size: 0.8rem; color: var(--text-muted); display: flex; align-items: flex-start; gap: 0.6rem;">
               <span style="font-size: 1.2rem; line-height: 1;">💾</span>
               <div>
-                <strong style="color: var(--text-main);">School Google Drive Tip:</strong>
-                <div>Save this backup file directly into your McKinnon Google Drive folder (via Chromebook Files or Mac/PC Drive). If you ever change devices or clear your browser, you can restore all your cards in 1 second.</div>
+                <strong style="color: var(--text-main);">Cloud Backup Tip:</strong>
+                <div>Save this backup file into your Google Drive or OneDrive folder. If you ever switch devices or clear your browser, you can restore all your cards in 1 click.</div>
               </div>
             </div>
 
             <div class="form-group" style="margin-top: 14px;">
               <label class="form-label" for="select-export-scope">Folder to Export</label>
               <select class="form-input" id="select-export-scope">
-                <option value="">Whole Collection (All Classes & Decks)</option>
+                <option value="">Whole Collection (All Classes &amp; Decks)</option>
               </select>
             </div>
 
@@ -480,6 +489,9 @@ export class ModalManager {
   _wireImportExportEvents() {
     const el = this.ioModalEl;
     el.querySelector('#btn-close-io-modal').onclick = () => el.classList.add('hidden');
+    el.addEventListener('click', (e) => {
+      if (e.target === el) el.classList.add('hidden');
+    });
 
     const tabExport = el.querySelector('#tab-btn-export');
     const tabImport = el.querySelector('#tab-btn-import');
@@ -521,10 +533,11 @@ export class ModalManager {
       a.click();
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
+      showToast('Backup file downloaded', 'success');
     };
 
     // Importer State
-    let currentInputMode = 'file'; // 'file' or 'paste'
+    let currentInputMode = 'file';
     let currentFileText = '';
     let currentFileName = '';
     let currentPasteText = '';
@@ -576,7 +589,6 @@ export class ModalManager {
     const btnDigestClose = el.querySelector('#btn-digest-close');
     const btnDigestView = el.querySelector('#btn-digest-view');
 
-    // AI Prompt Template Tab Handlers
     const textareaAiPrompt = el.querySelector('#textarea-ai-prompt');
     if (textareaAiPrompt) {
       textareaAiPrompt.value = AI_PROMPT_TEMPLATE;
@@ -600,7 +612,7 @@ export class ModalManager {
           triggerBtn.innerHTML = originalHtml;
         }, 2200);
       } catch (err) {
-        alert('Failed to copy to clipboard automatically. You can copy the text manually from the box below!');
+        showToast('Could not copy automatically — please copy from the text box below.', 'warning');
       }
     };
 
@@ -621,7 +633,6 @@ export class ModalManager {
       };
     }
 
-    // Gizmo Share Link Fetcher Handler
     if (btnFetchGizmo) {
       btnFetchGizmo.onclick = async () => {
         const url = (inputGizmoUrl.value || '').trim();
@@ -654,67 +665,55 @@ export class ModalManager {
       };
     }
 
-    // Service Guide updates
     const updateServiceGuide = (serviceKey) => {
-      // Delimiter options only relevant for Quizlet
       if (groupDelimiterOptions) {
-        if (serviceKey === 'quizlet') {
-          groupDelimiterOptions.classList.remove('hidden');
-        } else {
-          groupDelimiterOptions.classList.add('hidden');
-        }
+        groupDelimiterOptions.classList.toggle('hidden', serviceKey !== 'quizlet' && serviceKey !== 'csv');
       }
-      // Gizmo share link input only relevant for Gizmo
       if (panelGizmo) {
-        if (serviceKey === 'gizmo') {
-          panelGizmo.classList.remove('hidden');
-        } else {
-          panelGizmo.classList.add('hidden');
-        }
-      }
-
-      // Update dropzone accept types & helper text per service
-      if (serviceKey === 'anki-apkg') {
-        fileInput.accept = '.apkg';
-        if (currentInputMode === 'paste') {
-          btnModeFile.click();
-        }
-        if (!currentFileName) {
-          fileLabel.textContent = 'Click or drag your Anki .apkg deck file here';
-          if (fileSub) fileSub.textContent = 'Supports .apkg deck packages with diagrams, images & occlusion masks';
-        }
-      } else if (serviceKey === 'anki') {
-        fileInput.accept = '.txt,.tsv,.csv';
-        if (!currentFileName) {
-          fileLabel.textContent = 'Click or drag your Anki .txt notes file here';
-          if (fileSub) fileSub.textContent = 'Supports Plain Text notes with HTML & cloze deletion tags';
-        }
-      } else if (serviceKey === 'quizlet') {
-        fileInput.accept = '.txt,.tsv,.csv';
-        if (!currentFileName) {
-          fileLabel.textContent = 'Click or drag a Quizlet export file here';
-          if (fileSub) fileSub.textContent = 'Supports Quizlet text, TSV, and CSV export files';
-        }
-      } else if (serviceKey === 'studycards') {
-        fileInput.accept = '.json';
-        if (!currentFileName) {
-          fileLabel.textContent = 'Click or drag a StudyCards .json backup file here';
-          if (fileSub) fileSub.textContent = 'Restores decks, card types, diagrams, and occlusion masks';
-        }
-      } else {
-        fileInput.accept = '.apkg,.txt,.tsv,.csv,.json';
-        if (!currentFileName) {
-          fileLabel.textContent = 'Click or drag a flashcard file here';
-          if (fileSub) fileSub.textContent = 'Accepts Anki (.apkg/.txt), Quizlet, Gizmo, and Backup (.json) files';
-        }
+        panelGizmo.classList.toggle('hidden', serviceKey !== 'gizmo');
       }
 
       const s = IMPORT_SERVICES[serviceKey];
+      if (s && s.acceptedExts) {
+        fileInput.accept = s.acceptedExts;
+      } else {
+        fileInput.accept = '.apkg,.txt,.tsv,.csv,.md,.json';
+      }
+
+      if (serviceKey === 'anki-apkg' && currentInputMode === 'paste') {
+        btnModeFile.click();
+      }
+
+      if (!currentFileName) {
+        if (serviceKey === 'anki-apkg') {
+          fileLabel.textContent = 'Click or drag your Anki .apkg deck file here';
+          if (fileSub) fileSub.textContent = 'Supports .apkg deck packages with diagrams, images & occlusion masks';
+        } else if (serviceKey === 'anki') {
+          fileLabel.textContent = 'Click or drag your Anki .txt notes file here';
+          if (fileSub) fileSub.textContent = 'Supports Plain Text notes with #directives, HTML & cloze deletion tags';
+        } else if (serviceKey === 'quizlet') {
+          fileLabel.textContent = 'Click or drag a Quizlet / Knowt export file here';
+          if (fileSub) fileSub.textContent = 'Supports Quizlet & Knowt text, TSV, CSV, and JSON files';
+        } else if (serviceKey === 'remnote') {
+          fileLabel.textContent = 'Click or drag a RemNote .md or .txt file here';
+          if (fileSub) fileSub.textContent = 'Supports RemNote Markdown & text exports (::, :::, ;;, {{cloze}})';
+        } else if (serviceKey === 'csv') {
+          fileLabel.textContent = 'Click or drag a CSV or TSV spreadsheet file here';
+          if (fileSub) fileSub.textContent = 'Supports 2- or 3-column CSV/TSV files from Excel, Google Sheets, Brainscape, or Cram';
+        } else if (serviceKey === 'studycards') {
+          fileLabel.textContent = 'Click or drag a StudyCards .json backup file here';
+          if (fileSub) fileSub.textContent = 'Restores decks, card types, diagrams, and occlusion masks';
+        } else {
+          fileLabel.textContent = 'Click or drag a flashcard file here';
+          if (fileSub) fileSub.textContent = 'Accepts Anki (.apkg/.txt), Quizlet, RemNote (.md), CSV/TSV, and Backup (.json) files';
+        }
+      }
+
       if (s && s.instructions) {
         guideBox.innerHTML = `<strong>How to import from ${escapeHtml(s.name)}:</strong><br/>${escapeHtml(s.instructions)}`;
         guideBox.classList.remove('hidden');
       } else if (serviceKey === 'auto') {
-        guideBox.innerHTML = `⚡ <strong>Auto-Detect:</strong> StudyCards will automatically identify format signatures from Anki (.apkg & .txt), Gizmo.ai, Quizlet, and StudyCards JSON backups.`;
+        guideBox.innerHTML = `⚡ <strong>Auto-Detect:</strong> StudyCards automatically identifies format signatures from Anki (.apkg &amp; .txt), Quizlet, Knowt, RemNote, CSV/TSV spreadsheets, Gizmo.ai, and StudyCards JSON backups.`;
         guideBox.classList.remove('hidden');
       } else {
         guideBox.classList.add('hidden');
@@ -723,19 +722,13 @@ export class ModalManager {
     updateServiceGuide('auto');
 
     selectService.addEventListener('change', () => {
-      const val = selectService.value;
-      updateServiceGuide(val);
+      updateServiceGuide(selectService.value);
       runParseAndPreview();
     });
 
-    if (selectCardSep) {
-      selectCardSep.addEventListener('change', () => runParseAndPreview());
-    }
-    if (selectFieldSep) {
-      selectFieldSep.addEventListener('change', () => runParseAndPreview());
-    }
+    if (selectCardSep) selectCardSep.addEventListener('change', () => runParseAndPreview());
+    if (selectFieldSep) selectFieldSep.addEventListener('change', () => runParseAndPreview());
 
-    // Input mode switcher
     btnModeFile.onclick = () => {
       currentInputMode = 'file';
       btnModeFile.classList.add('active');
@@ -755,7 +748,6 @@ export class ModalManager {
       runParseAndPreview();
     };
 
-    // Destination Radios
     const updateDestControls = () => {
       const isNew = destRadioNew.checked;
       inputDeckName.disabled = !isNew;
@@ -764,7 +756,6 @@ export class ModalManager {
     destRadioNew.addEventListener('change', updateDestControls);
     destRadioExisting.addEventListener('change', updateDestControls);
 
-    // File Drag & Drop + Browse
     dropzone.onclick = () => fileInput.click();
 
     dropzone.addEventListener('dragover', (e) => {
@@ -794,13 +785,12 @@ export class ModalManager {
       currentFileName = file.name;
       const baseName = (file.name || '').split(/[\\/]/).pop() || '';
       const isApkg = baseName.toLowerCase().endsWith('.apkg');
-      
+
       const sizeStr = isApkg
         ? `${(file.size / (1024 * 1024)).toFixed(2)} MB`
         : `${Math.round(file.size / 1024 * 10) / 10} KB`;
       fileLabel.textContent = `Selected: ${baseName} (${sizeStr})`;
 
-      // Pre-fill deck name cleanly (strip extension and path)
       const stem = baseName.replace(/\.[^/.]+$/, '').replace(/[_-]/g, ' ').trim();
       if (stem && (!inputDeckName.value || inputDeckName.dataset.autoFilled)) {
         inputDeckName.value = stem.charAt(0).toUpperCase() + stem.slice(1);
@@ -821,7 +811,6 @@ export class ModalManager {
         btnTriggerImport.disabled = true;
         btnTriggerImport.textContent = '⏳ Processing .apkg...';
 
-        // 100% Native In-Browser Extraction with WebAssembly SQLite & JSZip
         import('../ankiPackageImporter.js')
           .then(({ parseAnkiPackageNative }) => {
             return parseAnkiPackageNative(file, (msg, pct) => {
@@ -887,14 +876,12 @@ export class ModalManager {
       reader.readAsText(file);
     };
 
-    // Paste Textarea Handler
     let debounceTimer = null;
     textareaPaste.addEventListener('input', () => {
       clearTimeout(debounceTimer);
       debounceTimer = setTimeout(() => {
         currentPasteText = textareaPaste.value;
         const trimmed = currentPasteText.trim();
-        // Auto-detect Gizmo URL pasted in text box
         if ((trimmed.startsWith('http://') || trimmed.startsWith('https://')) && trimmed.includes('gizmo.ai')) {
           if (inputGizmoUrl) inputGizmoUrl.value = trimmed;
           selectService.value = 'gizmo';
@@ -904,13 +891,11 @@ export class ModalManager {
       }, 150);
     });
 
-    // Toggle warnings detail
     btnToggleWarnings.onclick = () => {
       const isHidden = warningsList.classList.toggle('hidden');
       btnToggleWarnings.textContent = isHidden ? 'Details ▼' : 'Hide ▲';
     };
 
-    // Live Parser & Preview Function
     const runParseAndPreview = (useExistingParsed = false) => {
       let parsed = (useExistingParsed && currentParsed) ? currentParsed : null;
 
@@ -949,7 +934,6 @@ export class ModalManager {
 
       previewBox.classList.remove('hidden');
 
-      // Gizmo URL only detected (prompt user to click Fetch)
       if (parsed.isGizmoUrlOnly) {
         groupDestPicker.classList.add('hidden');
         groupNativeBackup.classList.add('hidden');
@@ -962,7 +946,6 @@ export class ModalManager {
         return;
       }
 
-      // Native StudyCards Backup format
       if (parsed.isNativeBackup && parsed.success) {
         groupDestPicker.classList.add('hidden');
         groupNativeBackup.classList.remove('hidden');
@@ -971,9 +954,10 @@ export class ModalManager {
         const ioBadge = types.image_occlusion ? `<span class="type-tag-badge" style="background: rgba(192, 86, 56, 0.12); color: #c05638; border: 1px solid rgba(192, 86, 56, 0.25);">🖼️ ${types.image_occlusion} Image Occlusion</span>` : '';
         const clozeBadge = types.cloze ? `<span class="type-tag-badge cloze">✏️ ${types.cloze} Cloze</span>` : '';
         const revBadge = types.reversible ? `<span class="type-tag-badge reversible">🔄 ${types.reversible} Reversible</span>` : '';
-        const basicBadge = types.basic ? `<span class="type-tag-badge basic">📄 ${types.basic} Basic</span>` : '';
+        const basicCount = (types.basic || 0) + (types.image || 0);
+        const basicBadge = basicCount ? `<span class="type-tag-badge basic">📄 ${basicCount} Basic</span>` : '';
 
-        previewTitle.innerHTML = `<span>✅</span> <span>Found StudyCards Collection: <strong>${parsed.stats.validCards} cards</strong> in <strong>${parsed.stats.groupsCount} folders</strong></span>`;
+        previewTitle.innerHTML = `<span>✅</span> <span>Found Collection: <strong>${parsed.stats.validCards} cards</strong> in <strong>${parsed.stats.groupsCount} folders</strong></span>`;
         previewBadges.innerHTML = `
           <span class="type-tag-badge basic" style="font-weight: 700;">${parsed.stats.validCards} Cards</span>
           <span class="type-tag-badge reversible">${parsed.stats.groupsCount} Folders</span>
@@ -989,7 +973,6 @@ export class ModalManager {
         return;
       }
 
-      // Standard flashcards format (Quizlet, Anki, RemNote, Cram, Knowt, CSV, etc.)
       groupDestPicker.classList.remove('hidden');
       groupNativeBackup.classList.add('hidden');
 
@@ -1016,24 +999,18 @@ export class ModalManager {
         return;
       }
 
-      // Successful card parsing
-      previewTitle.innerHTML = `<span>✅</span> <span>Detected <strong>${parsed.serviceName}</strong>: <strong>${parsed.cards.length} cards</strong> ready to import</span>`;
+      // Auto-fill deck name if detected from file/headers and input is blank
+      if (parsed.deckName && !parsed.deckName.endsWith('Deck') && (!inputDeckName.value || inputDeckName.dataset.autoFilled)) {
+        inputDeckName.value = parsed.deckName;
+        inputDeckName.dataset.autoFilled = 'true';
+      }
 
-      // Card type badges & Separator info badge
+      previewTitle.innerHTML = `<span>✅</span> <span>Detected <strong>${escapeHtml(parsed.serviceName)}</strong>: <strong>${parsed.cards.length} cards</strong> ready to import</span>`;
+
       const types = parsed.stats.cardTypes || {};
       let badgesHtml = '';
       if (types.basic) badgesHtml += `<span class="type-tag-badge basic">${types.basic} Basic</span>`;
-      if (types.cloze) {
-        let clozeDetail = '';
-        if (types.clozeGuessAll || types.clozeContext) {
-          const parts = [];
-          if (types.clozeGuessOne) parts.push(`${types.clozeGuessOne} Guess One`);
-          if (types.clozeGuessAll) parts.push(`${types.clozeGuessAll} Guess All`);
-          if (types.clozeContext) parts.push(`${types.clozeContext} Context`);
-          clozeDetail = ` (${parts.join(', ')})`;
-        }
-        badgesHtml += `<span class="type-tag-badge cloze">${types.cloze} Cloze${clozeDetail}</span>`;
-      }
+      if (types.cloze) badgesHtml += `<span class="type-tag-badge cloze">${types.cloze} Cloze</span>`;
       if (types.reversible) badgesHtml += `<span class="type-tag-badge reversible">${types.reversible} Reversible</span>`;
 
       if (parsed.detectedSeparators) {
@@ -1043,7 +1020,6 @@ export class ModalManager {
       }
       previewBadges.innerHTML = badgesHtml;
 
-      // Warnings / Skipped Rows
       if (parsed.warnings && parsed.warnings.length > 0) {
         warningsBox.classList.remove('hidden');
         warningsText.textContent = `⚠️ ${parsed.warnings.length} line${parsed.warnings.length > 1 ? 's' : ''} skipped`;
@@ -1057,17 +1033,14 @@ export class ModalManager {
         warningsBox.classList.add('hidden');
       }
 
-      // Sample Cards Preview (Show up to 4 preview cards with type badges)
       samplesWrapper.classList.remove('hidden');
       const samples = parsed.cards.slice(0, 4);
       samplesContent.innerHTML = samples.map((c, i) => {
-        let typeBadge = '';
+        let typeBadge = `<span class="type-tag-badge basic" style="font-size:0.68rem; margin-left:auto;">Basic</span>`;
         if (c.type === CARD_TYPES.CLOZE) {
           typeBadge = `<span class="type-tag-badge cloze" style="font-size:0.68rem; margin-left:auto;">Cloze</span>`;
         } else if (c.type === CARD_TYPES.REVERSIBLE) {
           typeBadge = `<span class="type-tag-badge reversible" style="font-size:0.68rem; margin-left:auto;">Reversible</span>`;
-        } else {
-          typeBadge = `<span class="type-tag-badge basic" style="font-size:0.68rem; margin-left:auto;">Basic</span>`;
         }
 
         return `
@@ -1078,7 +1051,7 @@ export class ModalManager {
           </div>
           <div class="sample-card-row">
             <span class="sample-card-lbl">Front:</span>
-            <span class="sample-card-val" style="white-space: pre-wrap; word-break: break-word; max-height: 5em; overflow-y: auto;">${escapeHtml(c.front || c.clozeText)}</span>
+            <span class="sample-card-val" style="white-space: pre-wrap; word-break: break-word; max-height: 5em; overflow-y: auto;">${escapeHtml(c.clozeText || c.front)}</span>
           </div>
           <div class="sample-card-row">
             <span class="sample-card-lbl">Back:</span>
@@ -1093,7 +1066,7 @@ export class ModalManager {
       previewBox.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     };
 
-    // Execute Import Action
+    // Execute Import Action (Uses batched storage.saveCards for speed)
     btnTriggerImport.onclick = async () => {
       if (!currentParsed || !currentParsed.success) return;
 
@@ -1102,7 +1075,6 @@ export class ModalManager {
 
       try {
         if (currentParsed.isNativeBackup) {
-          // Native backup restore
           const mode = el.querySelector('input[name="nativeImportMode"]:checked').value;
           const result = await storage.importData(currentParsed.nativeData, mode);
 
@@ -1113,7 +1085,6 @@ export class ModalManager {
           digestWarningsBlock.classList.add('hidden');
           lastImportedGroupId = (currentParsed.groups && currentParsed.groups.length > 0) ? currentParsed.groups[0].id : null;
         } else {
-          // Flashcards import (Quizlet, Anki, RemNote, etc.)
           let targetGroupId = null;
           let targetGroupName = '';
 
@@ -1136,26 +1107,23 @@ export class ModalManager {
 
           lastImportedGroupId = targetGroupId;
 
-          // Save parsed cards
-          for (const card of currentParsed.cards) {
-            const cardObj = createCard({
-              groupId: targetGroupId,
-              front: card.front,
-              back: card.back,
-              hint: card.hint || '',
-              type: card.type || CARD_TYPES.BASIC,
-              clozeText: card.clozeText || (card.type === CARD_TYPES.CLOZE ? card.front : ''),
-              clozeMode: card.clozeMode || OCCLUSION_MODES.HIDE_ONE_GUESS_ONE,
-              imageUrl: card.imageUrl || '',
-              imageOcclusions: Array.isArray(card.imageOcclusions) ? card.imageOcclusions : [],
-              occlusionMode: card.occlusionMode || OCCLUSION_MODES.HIDE_ALL_GUESS_ONE,
-              boxSrs: card.boxSrs || {},
-              tags: Array.isArray(card.tags) && card.tags.length > 0 ? card.tags : ['imported']
-            });
-            await storage.saveCard(cardObj);
-          }
+          const cardsToSave = currentParsed.cards.map(card => createCard({
+            groupId: targetGroupId,
+            front: card.front,
+            back: card.back,
+            hint: card.hint || '',
+            type: card.type || CARD_TYPES.BASIC,
+            clozeText: card.clozeText || (card.type === CARD_TYPES.CLOZE ? card.front : ''),
+            clozeMode: OCCLUSION_MODES.HIDE_ONE_GUESS_ONE,
+            imageUrl: card.imageUrl || '',
+            imageOcclusions: Array.isArray(card.imageOcclusions) ? card.imageOcclusions : [],
+            occlusionMode: card.occlusionMode || OCCLUSION_MODES.HIDE_ALL_GUESS_ONE,
+            boxSrs: card.boxSrs || {},
+            tags: Array.isArray(card.tags) && card.tags.length > 0 ? card.tags : ['imported']
+          }));
 
-          // Populate finished digest
+          await storage.saveCards(cardsToSave);
+
           digestSubtitle.innerHTML = `Successfully imported <strong>${currentParsed.cards.length} cards</strong> into <strong>${escapeHtml(targetGroupName)}</strong>.`;
           digestStatCards.textContent = currentParsed.cards.length;
           digestStatSource.textContent = currentParsed.serviceName;
@@ -1177,20 +1145,17 @@ export class ModalManager {
           }
         }
 
-        // Show digest screen
         formView.classList.add('hidden');
         digestView.classList.remove('hidden');
 
-        // Refresh app state
         window.dispatchEvent(new CustomEvent('groups-updated'));
       } catch (err) {
-        alert(`Import error: ${err.message}`);
+        showToast(`Import error: ${err.message}`, 'danger');
         btnTriggerImport.disabled = false;
         btnTriggerImport.textContent = `📥 Import ${currentParsed.cards.length} Cards Now`;
       }
     };
 
-    // Digest Finish View Handlers
     btnDigestClose.onclick = () => {
       el.classList.add('hidden');
     };
@@ -1212,31 +1177,28 @@ export class ModalManager {
     const selectExport = this.ioModalEl.querySelector('#select-export-scope');
     const selectTarget = this.ioModalEl.querySelector('#select-target-group');
 
-    // Populate Export Select
     selectExport.innerHTML = '<option value="">Whole Collection (All Classes & Decks)</option>';
     for (const g of groups) {
       const opt = document.createElement('option');
       opt.value = g.id;
-      opt.textContent = `${g.name} (${g.type || 'folder'})`;
+      opt.textContent = `${g.name} (${getGroupLevelLabel(g.type)})`;
       if (options.defaultGroupId && g.id === options.defaultGroupId) {
         opt.selected = true;
       }
       selectExport.appendChild(opt);
     }
 
-    // Populate Import Target Select
     selectTarget.innerHTML = '';
     for (const g of groups) {
       const opt = document.createElement('option');
       opt.value = g.id;
-      opt.textContent = `${g.name} (${g.type || 'folder'})`;
+      opt.textContent = `${g.name} (${getGroupLevelLabel(g.type)})`;
       if (options.defaultGroupId && g.id === options.defaultGroupId) {
         opt.selected = true;
       }
       selectTarget.appendChild(opt);
     }
 
-    // Reset view states
     const formView = this.ioModalEl.querySelector('#import-form-view');
     const digestView = this.ioModalEl.querySelector('#import-finished-digest');
     if (formView) formView.classList.remove('hidden');
@@ -1299,14 +1261,14 @@ export class ModalManager {
       <div class="modal-window animate-scale-up">
         <div class="modal-header">
           <h3>Study Settings</h3>
-          <button class="btn-close" id="btn-close-settings-modal">&times;</button>
+          <button class="btn-close" id="btn-close-settings-modal" title="Close (Esc)">&times;</button>
         </div>
         <div class="modal-body">
           <form id="settings-form">
             <div class="form-group">
-              <label class="form-label" for="input-daily-goal">Daily Cards Target Goal</label>
+              <label class="form-label" for="input-daily-goal">Daily New Cards Target Goal</label>
               <input type="number" class="form-input" id="input-daily-goal" min="5" max="200" required/>
-              <span class="form-help">Number of cards you aim to review each day to maintain your streak.</span>
+              <span class="form-help">Number of new cards introduced each day alongside due reviews.</span>
             </div>
 
             <div class="form-group">
@@ -1369,17 +1331,19 @@ export class ModalManager {
     document.body.appendChild(el);
     this.settingsModalEl = el;
 
-    const cancelSettings = async () => {
+    this._cancelSettings = async () => {
       const current = await storage.getSettings();
       document.documentElement.setAttribute('data-theme', current.theme || 'light');
       document.documentElement.setAttribute('data-accent', current.accent || 'orange');
       el.classList.add('hidden');
     };
 
-    el.querySelector('#btn-close-settings-modal').onclick = cancelSettings;
-    el.querySelector('#btn-cancel-settings').onclick = cancelSettings;
+    el.querySelector('#btn-close-settings-modal').onclick = this._cancelSettings;
+    el.querySelector('#btn-cancel-settings').onclick = this._cancelSettings;
+    el.addEventListener('click', (e) => {
+      if (e.target === el) this._cancelSettings();
+    });
 
-    // Live preview on theme / accent change
     el.querySelector('#select-theme').addEventListener('change', (e) => {
       document.documentElement.setAttribute('data-theme', e.target.value);
     });
@@ -1407,6 +1371,7 @@ export class ModalManager {
       document.documentElement.setAttribute('data-accent', accent);
       el.classList.add('hidden');
       window.dispatchEvent(new CustomEvent('settings-updated'));
+      showToast('Settings saved', 'success');
     };
   }
 

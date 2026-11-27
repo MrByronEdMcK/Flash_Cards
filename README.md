@@ -74,6 +74,8 @@ Speed through your reviews with intuitive keyboard shortcuts:
 | `2` | Rate **Hard** |
 | `3` | Rate **Good** |
 | `4` | Rate **Easy** |
+| `Z` or `Ctrl+Z` | **Undo** last card rating |
+| `E` | **Edit** current card mid-review |
 | `Esc` | Exit study session back to Dashboard |
 
 ---

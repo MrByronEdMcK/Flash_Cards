@@ -80,7 +80,11 @@ class FlashcardApp {
       link.addEventListener('click', (e) => {
         e.preventDefault();
         const view = link.dataset.view;
-        this.navigate(view);
+        if (view === 'decks') {
+          this.navigate('decks', { viewMode: 'explorer' });
+        } else {
+          this.navigate(view);
+        }
       });
     });
 

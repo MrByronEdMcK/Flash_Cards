@@ -14,10 +14,17 @@ const DB_VERSION = 1;
 class StorageService {
   constructor() {
     this.db = null;
+    this._initPromise = null;
     this.isIndexedDBAvailable = typeof indexedDB !== 'undefined';
   }
 
   async init() {
+    if (this._initPromise) return this._initPromise;
+    this._initPromise = this._doInit();
+    return this._initPromise;
+  }
+
+  async _doInit() {
     if (!this.isIndexedDBAvailable) {
       console.warn('IndexedDB not available, falling back to localStorage');
       this._initLocalStorage();
@@ -25,7 +32,9 @@ class StorageService {
     }
 
     try {
-      this.db = await this._openDB();
+      if (!this.db) {
+        this.db = await this._openDB();
+      }
 
       // Check if DB is empty, if so seed sample data
       const cards = await this.getCards();

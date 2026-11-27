@@ -1,10 +1,10 @@
 /**
  * StudyCards Service Worker
  * Provides offline caching, standalone desktop/Chromebook PWA support,
- * and background asset updates via GitHub.
+ * and Network-First asset loading so code/UI updates appear immediately on reload.
  */
 
-const CACHE_NAME = 'studycards-v25';
+const CACHE_NAME = 'studycards-v26';
 
 const STATIC_ASSETS = [
   './',
@@ -36,24 +36,34 @@ const STATIC_ASSETS = [
   './icons/icon-512.png'
 ];
 
-// Install: Cache all static assets
+// Install: Pre-cache all static assets bypassing browser HTTP disk cache
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => {
-      console.log('[SW] Pre-caching offline assets');
-      return cache.addAll(STATIC_ASSETS);
+    caches.open(CACHE_NAME).then(async (cache) => {
+      await Promise.all(
+        STATIC_ASSETS.map(async (assetUrl) => {
+          try {
+            const response = await fetch(assetUrl, { cache: 'no-cache' });
+            if (response && response.ok) {
+              await cache.put(assetUrl, response);
+            }
+          } catch (err) {
+            // Fallback to default cache add if offline during install
+            await cache.add(assetUrl).catch(() => {});
+          }
+        })
+      );
     }).then(() => self.skipWaiting())
   );
 });
 
-// Activate: Clean up old caches
+// Activate: Clean up old caches and claim clients immediately
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) => {
       return Promise.all(
         keys.map((key) => {
           if (key !== CACHE_NAME) {
-            console.log('[SW] Removing old cache:', key);
             return caches.delete(key);
           }
         })
@@ -62,16 +72,15 @@ self.addEventListener('activate', (event) => {
   );
 });
 
-// Fetch: Stale-While-Revalidate for app assets, Cache-First for fonts
+// Fetch: Network-First for app code/styles (so updates show immediately), Cache-First for fonts
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
 
-  // Ignore non-GET requests or browser extension schemes
   if (event.request.method !== 'GET' || !url.protocol.startsWith('http')) {
     return;
   }
 
-  // Google Fonts caching
+  // Google Fonts caching (Cache-First)
   if (url.origin.includes('fonts.googleapis.com') || url.origin.includes('fonts.gstatic.com')) {
     event.respondWith(
       caches.open('studycards-fonts').then((cache) => {
@@ -87,10 +96,10 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // App Assets: Stale-While-Revalidate (Instant offline response + background refresh)
+  // App Assets: Network-First with cache: 'no-cache' and offline fallback to Cache Storage
   event.respondWith(
-    caches.match(event.request).then((cached) => {
-      const fetchPromise = fetch(event.request).then((networkResp) => {
+    fetch(event.request, { cache: 'no-cache' })
+      .then((networkResp) => {
         if (networkResp && networkResp.status === 200) {
           const respClone = networkResp.clone();
           caches.open(CACHE_NAME).then((cache) => {
@@ -98,12 +107,9 @@ self.addEventListener('fetch', (event) => {
           });
         }
         return networkResp;
-      }).catch((err) => {
-        // Network offline, return cached or fail gracefully
-        return cached;
-      });
-
-      return cached || fetchPromise;
-    })
+      })
+      .catch(() => {
+        return caches.match(event.request, { ignoreSearch: true });
+      })
   );
 });

@@ -59,7 +59,8 @@ export class TreeView {
 
     if (options.focusGroupId) {
       this.selectedGroupId = options.focusGroupId;
-      this.expandedGroupIds.add(options.focusGroupId);
+      const ancestors = getGroupAncestors(options.focusGroupId, groups);
+      ancestors.forEach(a => this.expandedGroupIds.add(a.id));
       this.viewMode = 'cards';
     } else if (options.viewMode) {
       this.viewMode = options.viewMode;
@@ -67,12 +68,6 @@ export class TreeView {
 
     if ((!this.selectedGroupId || !groups.some(g => g.id === this.selectedGroupId)) && groups.length > 0) {
       this.selectedGroupId = groups[0].id;
-      this.expandedGroupIds.add(groups[0].id);
-    }
-
-    if (this.selectedGroupId) {
-      const ancestors = getGroupAncestors(this.selectedGroupId, groups);
-      ancestors.forEach(a => this.expandedGroupIds.add(a.id));
     }
 
     // Build hierarchy with order-awareness

@@ -211,7 +211,9 @@ class FlashcardApp {
   _setupServiceWorker() {
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', () => {
-        navigator.serviceWorker.register('./sw.js').then((registration) => {
+        navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).then((registration) => {
+          registration.update().catch(() => {});
+
           registration.addEventListener('updatefound', () => {
             const newWorker = registration.installing;
             if (!newWorker) return;
@@ -248,7 +250,6 @@ class FlashcardApp {
     let deferredPrompt = null;
 
     window.addEventListener('beforeinstallprompt', (e) => {
-      e.preventDefault();
       deferredPrompt = e;
       if (installBtn) installBtn.classList.remove('hidden');
     });
